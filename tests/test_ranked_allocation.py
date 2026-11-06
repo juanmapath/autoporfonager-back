@@ -235,3 +235,149 @@ def test_engine_missing_metric_lowers_rank_and_reports_it(monkeypatch):
     assert diag["BBB"]["percentiles"]["m1"] == 0.0
     assert diag["BBB"]["missing_metrics"] == ["m1"]
     assert diag["AAA"]["missing_metrics"] == []
+
+
+# ---------------------------------------------------------------------------
+# 05a B1-H1: contexto inyectable (_as_of, _instruments, _statements, _sub_signals) y universo parcial
+# ---------------------------------------------------------------------------
+import datetime as _dt
+
+import numpy as _np
+
+from apps.strategies.signals.catalog import STRATEGY_MAP
+
+
+def _trend_bars(symbols, n=160, seed=3):
+    rng = _np.random.default_rng(seed)
+    dates = pd.bdate_range("2023-01-02", periods=n)
+    out = {}
+    for k, s in enumerate(symbols):
+        # baja y luego sube para que haya cruces de medias en la sub-estrategia
+        drift = _np.r_[_np.full(n // 2, -0.004), _np.full(n - n // 2, 0.006 + 0.002 * k)]
+        close = 100 * _np.exp(_np.cumsum(drift + rng.normal(0, 0.01, n)))
+        out[s] = pd.DataFrame({"Open": close, "High": close * 1.01, "Low": close * 0.99, "Close": close,
+                               "Volume": [1000] * n}, index=dates)
+    return out
+
+
+def _mk_instruments(symbols):
+    return {s: Instrument.objects.create(symbol=s, name=s, asset_class="equity") for s in symbols}
+
+
+def _strip(diag):
+    return {s: {k: v for k, v in d.items()} for s, d in diag.items()}
+
+
+@pytest.mark.django_db
+def test_injected_context_matches_database_path():
+    syms = ["AAA", "BBB", "CCC"]
+    insts = _mk_instruments(syms)
+    today = timezone.now().date()
+    for i, s in enumerate(syms[:2]):
+        FundamentalStatement.objects.create(
+            instrument=insts[s], period_type="Q", period_end=today - _dt.timedelta(days=30), available_at=today,
+            source="fmp", data={"revenue": 100.0, "operating_income": 10.0 * (i + 1), "net_income": 5.0,
+                                "total_equity": 50.0},
+        )
+    bars = _trend_bars(syms)
+    params = {
+        "metrics": [{"key": "operating_margin", "weight": 1.0}, {"key": "momentum_6m", "weight": 0.5},
+                    {"key": "volatility_3m", "weight": 0.5}],
+        "rank_weights": [0.5, 0.3, 0.2], "execution": {"mode": "hold"},
+    }
+    engine = RankedAllocationEngine()
+    t_db, d_db = engine.compute_signal(bars, params, {})
+    stmts = {s: list(FundamentalStatement.objects.filter(instrument=insts[s])) for s in syms}
+    t_inj, d_inj = engine.compute_signal(
+        bars, {**params, "_as_of": today, "_instruments": insts, "_statements": stmts}, {})
+    assert t_inj == t_db
+    assert _strip(d_inj) == _strip(d_db)
+
+
+@pytest.mark.django_db
+def test_injected_statements_filtered_by_as_of():
+    syms = ["AAA", "BBB"]
+    insts = _mk_instruments(syms)
+    as_of = _dt.date(2023, 6, 30)
+    early = FundamentalStatement(instrument=insts["AAA"], period_type="FY", period_end=_dt.date(2023, 3, 31),
+                                 available_at=_dt.date(2023, 5, 1), source="fmp",
+                                 data={"revenue": 100.0, "operating_income": 5.0})
+    late = FundamentalStatement(instrument=insts["AAA"], period_type="FY", period_end=_dt.date(2023, 6, 30),
+                                available_at=_dt.date(2023, 8, 1), source="fmp",
+                                data={"revenue": 100.0, "operating_income": 50.0})
+    bbb = FundamentalStatement(instrument=insts["BBB"], period_type="FY", period_end=_dt.date(2023, 3, 31),
+                               available_at=_dt.date(2023, 5, 1), source="fmp",
+                               data={"revenue": 100.0, "operating_income": 20.0})
+    params = {"metrics": [{"key": "operating_margin", "weight": 1.0}], "rank_weights": [0.6, 0.4],
+              "execution": {"mode": "hold"}, "_as_of": pd.Timestamp(as_of), "_instruments": insts,
+              "_statements": {"AAA": [late, early], "BBB": [bbb]}}
+    _, diag = RankedAllocationEngine().compute_signal(_trend_bars(syms), params, {})
+    # El estado de AAA publicado despues de as_of (margen 50%) no se ve: AAA 5% < BBB 20%
+    assert diag["AAA"]["raw_metrics"]["operating_margin"] == pytest.approx(0.05)
+    assert diag["BBB"]["rank"] == 1
+
+
+@pytest.mark.django_db
+def test_injected_instruments_skip_missing_symbol_like_database():
+    syms = ["AAA", "BBB"]
+    insts = _mk_instruments(["AAA"])  # BBB no existe en la base
+    params = {"metrics": [{"key": "momentum_6m", "weight": 1.0}], "rank_weights": [0.6, 0.4],
+              "execution": {"mode": "hold"}}
+    bars = _trend_bars(syms)
+    engine = RankedAllocationEngine()
+    assert engine.compute_signal(bars, {**params, "_instruments": insts}, {}) == engine.compute_signal(bars, params, {})
+
+
+@pytest.mark.django_db
+def test_injected_sub_signals_match_computed():
+    syms = ["AAA", "BBB"]
+    _mk_instruments(syms)
+    bars = _trend_bars(syms)
+    sub = {"short_ma": 10, "long_ma": 30}
+    params = {"metrics": [{"key": "momentum_6m", "weight": 1.0}], "rank_weights": [0.6, 0.4],
+              "execution": {"mode": "strategy", "strategy_name": "TrendFollowing_GoldCross", "params": sub}}
+    engine = RankedAllocationEngine()
+    t_ref, d_ref = engine.compute_signal(bars, params, {})
+    fn = STRATEGY_MAP["TrendFollowing_GoldCross"]
+    pre = {s: fn(df, sub) for s, df in bars.items()}
+    t_inj, d_inj = engine.compute_signal(bars, {**params, "_sub_signals": pre}, {})
+    assert t_inj == t_ref and _strip(d_inj) == _strip(d_ref)
+    assert any(v > 0 for v in t_ref.values())  # el escenario tiene al menos una posicion abierta
+
+
+@pytest.mark.django_db
+def test_partial_universe_cash_uses_first_weights_without_renormalizing():
+    syms = ["AAA", "BBB"]
+    _mk_instruments(syms)
+    bars = _trend_bars(syms)
+    params = {"metrics": [{"key": "momentum_6m", "weight": 1.0}], "rank_weights": [0.5, 0.3, 0.2],
+              "execution": {"mode": "hold"}}
+    engine = RankedAllocationEngine()
+    t_cash, d_cash = engine.compute_signal(bars, {**params, "_partial_universe": "cash"}, {})
+    first = next(s for s, d in d_cash.items() if d["rank"] == 1)
+    second = next(s for s, d in d_cash.items() if d["rank"] == 2)
+    assert t_cash[first] == Decimal("0.5") and t_cash[second] == Decimal("0.3")
+    assert sum(t_cash.values()) == Decimal("0.8")  # 20% del puesto 3 queda en caja
+    # Sin la opcion (vivo): pesos iguales como siempre
+    t_eq, _ = engine.compute_signal(bars, params, {})
+    assert all(v == Decimal("0.5") for v in t_eq.values())
+
+
+@pytest.mark.django_db
+def test_partial_universe_cash_same_length_unchanged():
+    syms = ["AAA", "BBB"]
+    _mk_instruments(syms)
+    bars = _trend_bars(syms)
+    params = {"metrics": [{"key": "momentum_6m", "weight": 1.0}], "rank_weights": [0.7, 0.3],
+              "execution": {"mode": "hold"}}
+    engine = RankedAllocationEngine()
+    assert engine.compute_signal(bars, {**params, "_partial_universe": "cash"}, {}) == engine.compute_signal(bars, params, {})
+
+
+def test_as_of_date_normalization():
+    f = RankedAllocationEngine._as_of_date
+    assert f(_dt.date(2020, 1, 2)) == _dt.date(2020, 1, 2)
+    assert f(_dt.datetime(2020, 1, 2, 15, 0)) == _dt.date(2020, 1, 2)
+    assert f(pd.Timestamp("2020-01-02")) == _dt.date(2020, 1, 2)
+    assert f("2020-01-02") == _dt.date(2020, 1, 2)
+    assert f(None) == timezone.now().date()
