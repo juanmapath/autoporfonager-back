@@ -236,3 +236,11 @@ def test_causality_check_and_daily_fallback():
     daily = RankingSimulator(bars, p, start=idx[130], min_history=130, force_daily_sub_signals=True).run()
     assert daily.warnings and not pre.warnings
     assert np.allclose(pre.equity, daily.equity)
+
+
+# H3: toda estrategia del catálogo que pueda usar un bot de ranking como ejecución debe ser causal
+# (la señal en t no cambia al ver barras posteriores); si no, el simulador recalcula día a día.
+@pytest.mark.parametrize("name", sorted(STRATEGY_MAP))
+def test_catalog_strategies_are_causal(name):
+    bars, _ = _bars(n=600, seeds=(5,))
+    assert check_causal(STRATEGY_MAP[name], bars["AAA"], {}, probes=10)
