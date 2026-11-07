@@ -198,7 +198,10 @@ def percentile_of(value: Optional[float], dist: List[Optional[float]]) -> Option
     d = [x for x in dist if x is not None and np.isfinite(x)]
     if value is None or not d:
         return None
-    return float(np.mean([x < value for x in d]) * 100.0)
+    # empates (p. ej. pesos iguales: todo orden da lo mismo) cuentan como mitad
+    tie = [abs(x - value) <= 1e-9 * max(1.0, abs(value)) for x in d]
+    below = [x < value and not t for x, t in zip(d, tie)]
+    return float((np.mean(below) + 0.5 * np.mean(tie)) * 100.0)
 
 
 # ------------------------------------------------------------------------------------------ variantes

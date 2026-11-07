@@ -54,6 +54,7 @@ def test_ic_is_one_for_monotone_score_and_minus_one_inverted():
 
 def test_percentile_of():
     assert E.percentile_of(0.5, [0.1, 0.2, 0.6, 0.7]) == 50.0
+    assert E.percentile_of(0.3, [0.3, 0.3, 0.3, 0.3]) == 50.0              # empates: mitad
     assert E.percentile_of(None, [0.1]) is None
     assert E.percentile_of(1.0, [None, float("nan")]) is None
 

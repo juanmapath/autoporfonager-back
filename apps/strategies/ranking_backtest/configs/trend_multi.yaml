@@ -1,0 +1,29 @@
+# Trend multi-activo (05a §6). Variantes declaradas antes de mirar resultados; todas se reportan.
+# La dirección de cada métrica sale del registro (momentum: mayor es mejor; volatilidad: menor es mejor).
+name: Trend multi-activo
+symbols: [QQQ, GLD, TLT, UUP, DBC, IBIT]
+proxies: {IBIT: BTC-USD}
+rebalance: {frequency: monthly, tolerance: 0.05, mode: relative}
+params:
+  bot_type: ranked_allocation
+  rank_weights: [0.35, 0.25, 0.2, 0.1, 0.1, 0]
+  execution: {mode: hold}
+  leverage: 1.0
+  metrics: [{key: momentum_12m, weight: 1.0}]
+variants:
+  - name: "1 · Momentum 12m"
+    note: "momentum_12m, pesos por puesto [0.35, 0.25, 0.2, 0.1, 0.1, 0], hold, mensual."
+  - name: "2 · Momentum 6m + 12m"
+    note: "momentum_6m (0.5) + momentum_12m (0.5)."
+    params:
+      metrics: [{key: momentum_6m, weight: 0.5}, {key: momentum_12m, weight: 0.5}]
+  - name: "3 · Momentum 6m + 12m + volatilidad 3m"
+    note: "Como la 2, más volatility_3m (peso 0.5, menor es mejor)."
+    params:
+      metrics: [{key: momentum_6m, weight: 0.5}, {key: momentum_12m, weight: 0.5},
+                {key: volatility_3m, weight: 0.5}]
+  - name: "4 · Pesos iguales (referencia)"
+    note: "Como la 2, con los seis activos en pesos iguales (1/6 cada uno; el ranking no influye)."
+    params:
+      metrics: [{key: momentum_6m, weight: 0.5}, {key: momentum_12m, weight: 0.5}]
+      rank_weights: [0.16666667, 0.16666667, 0.16666667, 0.16666667, 0.16666667, 0.16666667]
