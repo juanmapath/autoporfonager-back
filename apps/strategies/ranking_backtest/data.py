@@ -111,6 +111,19 @@ def rebalance_flags(index: pd.DatetimeIndex, frequency: str) -> np.ndarray:
         return np.zeros(0, dtype=bool)
     if frequency == "never":
         return np.zeros(n, dtype=bool)
+    key = (index[0], index[-1], n, frequency)
+    if key in _FLAGS_CACHE and len(_FLAGS_CACHE[key][0]) == n and _FLAGS_CACHE[key][0].equals(pd.DatetimeIndex(index)):
+        return _FLAGS_CACHE[key][1].copy()
+    out = _rebalance_flags(index, frequency)
+    _FLAGS_CACHE[key] = (pd.DatetimeIndex(index), out)
+    return out.copy()
+
+
+_FLAGS_CACHE: Dict[tuple, tuple] = {}
+
+
+def _rebalance_flags(index: pd.DatetimeIndex, frequency: str) -> np.ndarray:
+    n = len(index)
     days = nyse_trading_days(index[0], index[-1] + pd.Timedelta(days=100))
     trading = set(days)
     nxt = pd.Series(list(days[1:]) + [pd.NaT], index=days)

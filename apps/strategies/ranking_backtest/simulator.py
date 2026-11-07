@@ -17,7 +17,7 @@ cierre ajustado (dividendos incluidos).
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -85,9 +85,11 @@ class RankingBacktestResult:
     margin_calls: List[str]
     interest_paid: float
     cash_yield_earned: float
-    turnover: float                      # suma |valor negociado| / equity medio
+    turnover: float                      # suma |valor negociado| / equity medio, por año
     universe_entries: Dict[str, str]
     warnings: List[str] = field(default_factory=list)
+    slippage_paid: float = 0.0
+    commission_paid: float = 0.0
     targets: Optional[List[Dict[str, Decimal]]] = None   # exposiciones del engine por día (tests de paridad)
     diagnostics_last: Dict[str, Any] = field(default_factory=dict)
 
@@ -109,7 +111,11 @@ class RankingSimulator:
                  costs: Optional[SimCosts] = None, initial_cash: float = 100000.0,
                  min_history: int = DEFAULT_MIN_HISTORY, rates: Optional[pd.Series] = None,
                  regime_series: Optional[Dict[str, pd.Series]] = None, calendar: Optional[pd.DatetimeIndex] = None,
-                 record_targets: bool = False, force_daily_sub_signals: bool = False):
+                 record_targets: bool = False, force_daily_sub_signals: bool = False,
+                 ranking_override: Optional[Callable[[pd.Timestamp, List[str]], List[str]]] = None,
+                 precomputed_sub: Optional[Dict[str, tuple]] = None):
+        """`ranking_override(t, universe) -> orden`: en cada día de re-ranking se usa ese orden en lugar del
+        score (variante de ranking aleatorio, 05a §5.1); el engine lo recibe como `frozen_ranking`."""
         bad = non_price_metrics(params)
         if bad:
             raise ValueError("El backtest de ranking B1 solo admite métricas de precio; estas requieren "
@@ -125,6 +131,7 @@ class RankingSimulator:
         self.min_history = int(min_history)
         self.config = RebalanceConfig(frequency=frequency, tolerance=Decimal(str(tolerance)), mode=tolerance_mode)
         self.record_targets = record_targets
+        self.ranking_override = ranking_override
         self.regime_series = regime_series or {}
         self.warnings: List[str] = []
 
@@ -155,7 +162,9 @@ class RankingSimulator:
         self.sub_params = execution.get("params", execution.get("strategy_params", {}))
         self.sub_fn = STRATEGY_MAP.get(self.sub_name) if self.exec_mode == "strategy" and self.sub_name else None
         self.sub_pre: Dict[str, tuple] = {}
-        if self.sub_fn is not None:
+        if self.sub_fn is not None and precomputed_sub:
+            self.sub_pre = dict(precomputed_sub)  # ya verificada y calculada por otra corrida sobre las mismas barras
+        elif self.sub_fn is not None:
             causal = not force_daily_sub_signals and all(
                 check_causal(self.sub_fn, df, self.sub_params) for df in self.bars.values())
             if causal:
@@ -200,7 +209,7 @@ class RankingSimulator:
         rankings: List[Dict[str, Any]] = []
         margin_calls: List[str] = []
         targets_log: List[Dict[str, Decimal]] = []
-        interest_paid = yield_earned = traded_value = 0.0
+        interest_paid = yield_earned = traded_value = slip_paid = comm_paid = 0.0
         entries: Dict[str, str] = {}
         last_order: Optional[List[str]] = None
         blocked = False
@@ -230,6 +239,8 @@ class RankingSimulator:
                     fill = px[s] * (1 - self.costs.slippage)
                     cash += q * fill - self.costs.commission
                     traded_value += q * fill
+                    slip_paid += q * px[s] * self.costs.slippage
+                    comm_paid += self.costs.commission
                     trades.append({"date": str(t.date()), "symbol": s, "side": "sell", "qty": q, "price": fill,
                                    "reason": "margin_call"})
                 shares = {}
@@ -247,10 +258,13 @@ class RankingSimulator:
             targets: Dict[str, Decimal] = {}
             if universe:
                 is_rank_day = self.flags[i] or last_order is None or set(last_order) != set(universe)
-                frozen = None if is_rank_day else last_order
+                if is_rank_day:
+                    frozen = list(self.ranking_override(t, list(universe))) if self.ranking_override else None
+                else:
+                    frozen = last_order
                 targets, diag = self._signal(engine, t, universe, frozen, day_pos)
                 order = sorted(diag, key=lambda s: diag[s]["rank"])
-                if not all(diag[s].get("ranking_frozen") for s in diag):
+                if is_rank_day:
                     rankings.append({"date": str(t.date()), "order": order,
                                      "scores": {s: diag[s]["composite_score"] for s in order}})
                 last_order = order
@@ -278,6 +292,8 @@ class RankingSimulator:
                 fill = price * (1 + self.costs.slippage) if delta > 0 else price * (1 - self.costs.slippage)
                 cash -= delta * fill + self.costs.commission
                 traded_value += abs(delta) * fill
+                slip_paid += abs(delta) * price * self.costs.slippage
+                comm_paid += self.costs.commission
                 trades.append({"date": str(t.date()), "symbol": s, "side": "buy" if delta > 0 else "sell",
                                "qty": abs(delta), "price": fill, "reason": reason})
                 if tgt <= 1e-12:
@@ -298,6 +314,7 @@ class RankingSimulator:
             weights=pd.DataFrame(weight_rows, index=self.index, columns=self.symbols).fillna(0.0),
             trades=trades, rankings=rankings, margin_calls=margin_calls, interest_paid=interest_paid,
             cash_yield_earned=yield_earned, turnover=(traded_value / avg_eq / years) if avg_eq > 0 else 0.0,
-            universe_entries=entries, warnings=list(self.warnings),
+            universe_entries=entries, warnings=list(self.warnings), slippage_paid=slip_paid,
+            commission_paid=comm_paid,
             targets=targets_log if self.record_targets else None, diagnostics_last=diag,
         )
