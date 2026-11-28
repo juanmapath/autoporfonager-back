@@ -47,6 +47,14 @@ def get_market_hours(dt: Optional[date] = None) -> Optional[Tuple[datetime, date
         return market_open, market_close
 
 
+def get_market_close_hhmm(dt: Optional[date] = None) -> Optional[str]:
+    """Hora de cierre NYSE del día en formato 'HH:MM' (NY), o None si no hay sesión."""
+    hours = get_market_hours(dt)
+    if not hours:
+        return None
+    return hours[1].strftime("%H:%M")
+
+
 def get_decision_window(dt: Optional[date] = None) -> Optional[Tuple[datetime, datetime]]:
     """Returns (decision_start, dispatch_cutoff) for market orders on given day."""
     hours = get_market_hours(dt)

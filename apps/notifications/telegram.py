@@ -22,10 +22,17 @@ def send_to_telegram(message: str, bot_token: str = "", chat_id: str = "") -> bo
     }
     try:
         res = requests.post(url, json=payload, timeout=10)
+        if res.status_code == 400:
+            # Markdown inválido (p. ej. un `_` o `[` sin escapar en un símbolo o error): la alerta
+            # no debe perderse, se reenvía como texto plano.
+            logger.warning(f"Telegram rechazó el Markdown ({res.text[:200]}). Reenviando como texto plano.")
+            plain = {k: v for k, v in payload.items() if k != "parse_mode"}
+            res = requests.post(url, json=plain, timeout=10)
         res.raise_for_status()
         return True
     except Exception as e:
-        logger.error(f"Failed to send telegram notification: {e}")
+        # Sin el token en el log: requests incluye la URL (con el token) en el mensaje de error.
+        logger.error(f"Failed to send telegram notification: {str(e).replace(token, '<token>')}")
         return False
 
 

@@ -302,6 +302,6 @@ def test_schedules_register_prewarm_at_1530():
     from django_celery_beat.models import PeriodicTask
 
     call_command("setup_botops_schedules", stdout=io.StringIO())
-    prewarm = PeriodicTask.objects.get(task="prewarm_market_data")
+    prewarm = PeriodicTask.objects.get(name="[Prewarm] Market Data Full History & Fundamentals")
     assert (prewarm.crontab.hour, prewarm.crontab.minute) == ("15", "30")
     assert tasks.prewarm_market_data.queue == "pipeline"

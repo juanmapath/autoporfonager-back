@@ -147,6 +147,9 @@ class DailyPipelineRun(TimeStampedModel):
     orchestration_status = models.CharField(max_length=16, choices=STEP_STATUS_CHOICES, default="pending")
     started_at = models.DateTimeField(null=True, blank=True)
     finished_at = models.DateTimeField(null=True, blank=True)
+    # Cierre NYSE real del día (16:00 o 13:00 NY en cierre anticipado): lo fija el plan de sesión de
+    # las 08:00 y el pipeline al arrancar. Permite auditar contra qué cierre se planificó el día.
+    market_close = models.DateTimeField(null=True, blank=True)
     # {"marketdata": {"seconds": 12.3, "instruments": 40, "errors": 0},
     #  "signals": {"seconds": 30.1, "versions": 5, "per_version": {"<slug>@v<n>": 4.2, ...}},
     #  "orchestration": {"seconds": 3.0, "portfolios": 1},

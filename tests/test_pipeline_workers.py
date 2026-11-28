@@ -63,8 +63,8 @@ def test_schedules_register_watchdogs():
     from django_celery_beat.models import PeriodicTask
 
     call_command("setup_botops_schedules", stdout=io.StringIO())
-    watchdog = PeriodicTask.objects.get(task="pipeline_watchdog")
-    post_cutoff = PeriodicTask.objects.get(task="pipeline_post_cutoff_check")
+    watchdog = PeriodicTask.objects.get(name="[Watchdog] Daily Pipeline Completion Check")
+    post_cutoff = PeriodicTask.objects.get(name="[Watchdog] Post-Cutoff Missed Orders Check")
     assert (watchdog.crontab.hour, watchdog.crontab.minute) == ("15", "56")
     assert (post_cutoff.crontab.hour, post_cutoff.crontab.minute) == ("16", "01")
 

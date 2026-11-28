@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from datetime import date
@@ -17,7 +18,7 @@ from apps.portfolios.models import Portfolio
 from apps.trading.models import RebalanceRun, OrderIntent
 from apps.trading.allocator import PortfolioAllocator
 from apps.trading.execution import OrderDispatcher
-from apps.trading.guards import skip_if_not_trading_day
+from apps.trading.guards import only_for_session_close, skip_if_not_trading_day
 from apps.trading.universe import pipeline_universe
 from apps.trading.cash_sweep import order_intent_ids_sells_first
 from apps.trading.pipeline import (
@@ -27,7 +28,7 @@ from apps.accounting.models import LogicalPosition, EquitySnapshot
 from apps.accounting.services import portfolio_equity
 from apps.brokers.services import sync_alpaca_account
 from core.locks import redis_lock
-from core.market_time import get_ny_now
+from core.market_time import get_market_hours, get_ny_now
 from core.money import quantize_amount
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ def _marketdata_refresh():
 
 @shared_task(name="prewarm_market_data", queue="pipeline")
 @skip_if_not_trading_day("prewarm_market_data")
+@only_for_session_close("prewarm_market_data")
 def prewarm_market_data():
     """
     Pre-calentamiento (15:30 NY): descarga el historial completo de los instrumentos del universo
@@ -502,6 +504,7 @@ def dispatch_pending_intent(dispatcher: OrderDispatcher, intent_id: int) -> bool
 
 @shared_task(name="dispatch_moc_and_manual_orders", queue="execution")
 @skip_if_not_trading_day("dispatch_moc_and_manual_orders")
+@only_for_session_close("dispatch_moc_and_manual_orders")
 def dispatch_moc_and_manual_orders():
     """
     Despacho (15:57 NY): envía órdenes de mercado DAY (admiten fracciones) a Alpaca y genera
@@ -510,6 +513,7 @@ def dispatch_moc_and_manual_orders():
     """
     logger.info("Executing dispatch_moc_and_manual_orders...")
     started = time.monotonic()
+    dispatch_started_ny = get_ny_now()
     active_runs = RebalanceRun.objects.filter(status="executing")
     dispatcher = OrderDispatcher()
     dispatched_count = 0
@@ -526,7 +530,11 @@ def dispatch_moc_and_manual_orders():
             run.save(update_fields=["status"])
 
     try:
-        record_timing("dispatch", {"seconds": round(time.monotonic() - started, 3), "orders": dispatched_count})
+        record_timing("dispatch", {
+            "seconds": round(time.monotonic() - started, 3),
+            "orders": dispatched_count,
+            "started_at_ny": dispatch_started_ny.isoformat(timespec="seconds"),
+        })
     except Exception as e:
         logger.error(f"No se pudo registrar la métrica de despacho: {e}")
     return f"Dispatched {dispatched_count} orders"
@@ -534,23 +542,27 @@ def dispatch_moc_and_manual_orders():
 
 @shared_task(name="run_daily_trading_pipeline", queue="pipeline")
 @skip_if_not_trading_day("run_daily_trading_pipeline")
+@only_for_session_close("run_daily_trading_pipeline")
 def run_daily_trading_pipeline():
     """
-    Cadena de preparación (15:50 NY):
+    Cadena de preparación (cierre-10min: 15:50 NY, o 12:50 en cierre anticipado):
     1. Descarga cotizaciones y barras (marketdata_refresh)
     2. Calcula regímenes y señales cuantitativas (compute_regimes_and_signals)
     3. Rebalancea portafolios generando intenciones de orden (orchestrate_portfolio_runs)
 
-    El envío de órdenes NO ocurre aquí: lo hace dispatch_moc_and_manual_orders a las 15:57 NY,
+    El envío de órdenes NO ocurre aquí: lo hace dispatch_moc_and_manual_orders en cierre-3min,
     para ejecutar lo más cerca posible del cierre con órdenes de mercado DAY.
     """
-    logger.info(">>> [PIPELINE 15:50 NY] Iniciando pipeline automatizado consecutivo...")
+    logger.info(">>> [PIPELINE cierre-10min NY] Iniciando pipeline automatizado consecutivo...")
     trade_date = get_ny_now().date()
+    hours = get_market_hours(trade_date)
 
     def mark_started(run):
         run.status = "running"
         run.started_at = timezone.now()
         run.finished_at = None
+        if hours:
+            run.market_close = hours[1]
 
     update_pipeline(trade_date, mark_started)
     try:
@@ -582,6 +594,7 @@ def run_daily_trading_pipeline():
 
 @shared_task(name="fallback_compute_signals", queue="pipeline")
 @skip_if_not_trading_day("fallback_compute_signals")
+@only_for_session_close("fallback_compute_signals")
 def fallback_compute_signals():
     """
     Respaldo programado (15:52 NY) del paso de señales: solo corre si el paso de hoy está
@@ -598,6 +611,7 @@ def fallback_compute_signals():
 
 @shared_task(name="fallback_orchestrate", queue="pipeline")
 @skip_if_not_trading_day("fallback_orchestrate")
+@only_for_session_close("fallback_orchestrate")
 def fallback_orchestrate():
     """
     Respaldo programado (15:53 NY) de la orquestación: solo corre si el paso de hoy está
@@ -627,8 +641,82 @@ def escape_markdown(text: str) -> str:
     return text
 
 
+def build_session_plan(trade_date: date) -> dict:
+    """
+    Plan de la sesión NYSE del día: hora de cierre y, por cada tarea relativa al cierre, el
+    PeriodicTask habilitado que correrá hoy (el que tiene `expected_close` = cierre de hoy).
+    `missing` lista las tareas sin schedule para el cierre de hoy: con ellas el día no se opera bien.
+    """
+    from django_celery_beat.models import PeriodicTask
+    from apps.trading.guards import EXPECTED_CLOSE_KWARG
+    from apps.trading.management.commands.setup_botops_schedules import CLOSE_RELATIVE_SCHEDULES
+
+    hours = get_market_hours(trade_date)
+    if not hours:
+        return {"trade_date": trade_date, "open": False, "close": None, "steps": [], "missing": []}
+
+    close_hhmm = hours[1].strftime("%H:%M")
+    by_task = {}
+    for pt in PeriodicTask.objects.filter(enabled=True, crontab__isnull=False).select_related("crontab"):
+        try:
+            kwargs = json.loads(pt.kwargs or "{}")
+        except ValueError:
+            kwargs = {}
+        if kwargs.get(EXPECTED_CLOSE_KWARG) == close_hhmm:
+            by_task[pt.task] = f"{int(pt.crontab.hour):02d}:{int(pt.crontab.minute):02d}"
+
+    steps, missing = [], []
+    for s in CLOSE_RELATIVE_SCHEDULES:
+        at = by_task.get(s["task"])
+        if at is None:
+            missing.append(s["task"])
+        else:
+            steps.append({"task": s["task"], "at": at})
+    steps.sort(key=lambda x: x["at"])
+    return {
+        "trade_date": trade_date, "open": True, "close": close_hhmm,
+        "early_close": close_hhmm != "16:00", "steps": steps, "missing": missing,
+    }
+
+
+@shared_task(name="send_session_plan", queue="celery")
+def send_session_plan():
+    """
+    Plan del día (08:00 NY): avisa por Telegram la hora de cierre NYSE de hoy y a qué hora corre
+    cada paso. Si hoy no hay sesión lo dice (sirve de heartbeat del bot y de Telegram); si algún
+    paso no tiene schedule para el cierre de hoy, la alerta es 🚨. Guarda el cierre en el
+    DailyPipelineRun del día para auditoría.
+    """
+    from apps.notifications.telegram import send_to_telegram
+
+    today = get_ny_now().date()
+    plan = build_session_plan(today)
+    if not plan["open"]:
+        send_to_telegram(escape_markdown(f"📅 [PLAN {today}] NYSE cerrado hoy. No se opera."))
+        return "Market closed"
+
+    hours = get_market_hours(today)
+
+    def set_close(run):
+        run.market_close = hours[1]
+
+    update_pipeline(today, set_close)
+
+    icon = "🚨" if plan["missing"] else ("⚠️" if plan["early_close"] else "📅")
+    kind = "CIERRE ANTICIPADO" if plan["early_close"] else "sesión normal"
+    lines = [f"{icon} [PLAN {today}] NYSE cierra a las {plan['close']} NY ({kind})."]
+    for step in plan["steps"]:
+        lines.append(f"- {step['at']} {step['task']}")
+    if plan["missing"]:
+        lines.append("Sin schedule para el cierre de hoy (no correrán):")
+        lines.extend(f"- {task}" for task in plan["missing"])
+    send_to_telegram(escape_markdown("\n".join(lines)))
+    return f"Plan sent: close {plan['close']}, {len(plan['steps'])} steps, {len(plan['missing'])} missing"
+
+
 @shared_task(name="pipeline_watchdog", queue="celery")
 @skip_if_not_trading_day("pipeline_watchdog")
+@only_for_session_close("pipeline_watchdog")
 def pipeline_watchdog():
     """
     Watchdog (15:56 NY, antes del despacho de 15:57): si el pipeline de hoy no terminó (`done`),
@@ -643,7 +731,7 @@ def pipeline_watchdog():
         return "Pipeline OK"
 
     if not run:
-        lines = [f"🚨 [PIPELINE {today}] No arrancó: no hay registro del pipeline a las 15:56 NY."]
+        lines = [f"🚨 [PIPELINE {today}] No arrancó: no hay registro del pipeline 4 min antes del cierre."]
     else:
         lines = [f"🚨 [PIPELINE {today}] No terminó a tiempo (estado: {run.status})."]
         if run.started_at:
@@ -661,6 +749,7 @@ def pipeline_watchdog():
 
 @shared_task(name="pipeline_post_cutoff_check", queue="celery")
 @skip_if_not_trading_day("pipeline_post_cutoff_check")
+@only_for_session_close("pipeline_post_cutoff_check")
 def pipeline_post_cutoff_check():
     """
     Chequeo post-corte (16:01 NY): avisa por Telegram si hoy hay RebalanceRun en `missed_cutoff`
@@ -694,6 +783,7 @@ def pipeline_post_cutoff_check():
 
 @shared_task(name="reconcile_broker_fills", queue="execution")
 @skip_if_not_trading_day("reconcile_broker_fills")
+@only_for_session_close("reconcile_broker_fills")
 def reconcile_broker_fills():
     """
     Reconciliación post-mercado (16:05 NY):
@@ -801,6 +891,7 @@ def diff_positions(logical: dict, broker: dict, tolerance: Decimal = POSITION_RE
 
 @shared_task(name="reconcile_positions_vs_broker", queue="execution")
 @skip_if_not_trading_day("reconcile_positions_vs_broker")
+@only_for_session_close("reconcile_positions_vs_broker")
 def reconcile_positions_vs_broker():
     """
     Red de seguridad post-cierre (16:10 NY): compara la suma de LogicalPosition por instrumento
@@ -861,6 +952,7 @@ def reconcile_positions_vs_broker():
 
 @shared_task(name="accrue_paper_dividends", queue="accounting")
 @skip_if_not_trading_day("accrue_paper_dividends")
+@only_for_session_close("accrue_paper_dividends")
 def accrue_paper_dividends_task():
     """Acredita los dividendos de las posiciones de portafolios paper (antes del snapshot diario)."""
     from apps.accounting.dividends import accrue_paper_dividends
@@ -870,6 +962,7 @@ def accrue_paper_dividends_task():
 
 @shared_task(name="accounting_daily_snapshot", queue="accounting")
 @skip_if_not_trading_day("accounting_daily_snapshot")
+@only_for_session_close("accounting_daily_snapshot")
 def accounting_daily_snapshot():
     """
     Genera el EquitySnapshot diario de cada portafolio activo. Las cuentas Alpaca se sincronizan
