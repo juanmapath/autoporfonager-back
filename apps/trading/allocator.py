@@ -10,7 +10,7 @@ from apps.marketdata.models import LatestQuote
 from apps.strategies.models import Signal
 from apps.trading.rebalance_policy import (
     is_portfolio_rebalance_date, is_bot_rebalance_date, bot_rebalance_config,
-    needs_portfolio_reset, decide_position_trade,
+    decide_position_trade, plan_incremental_funding, portfolio_rebalance_mode,
 )
 from core.market_time import NY_TZ
 from apps.trading.cash_sweep import (
@@ -54,8 +54,10 @@ class PortfolioAllocator:
 
         # Two-level rebalance policy.
         #  Level 1 (portfolio): each sleeve floats with its own PnL; on the portfolio rebalance date (and
-        #    band exceeded), on a weight change or a manual request ALL sleeves are reset to
-        #    equity x target_weight through cash transfers.
+        #    band exceeded) or on a manual request ALL sleeves are reset to equity x target_weight through
+        #    cash transfers. A weight change only moves the sleeves that changed (incremental), funded
+        #    with the cash they release plus unassigned cash; what cannot be funded waits for the next
+        #    portfolio rebalance date (`Portfolio.pending_sleeve_funding`).
         #  Level 2 (bot): entries / exits trade every day; resizing an open position waits for the BOT's
         #    rebalance date with drift above the BOT's tolerance (inherited from the portfolio if unset).
         run_date = self.run.as_of.astimezone(NY_TZ).date()
@@ -64,35 +66,73 @@ class PortfolioAllocator:
             RebalanceRun.objects.filter(portfolio=portfolio, status__in=["executing", "done"])
             .exclude(id=self.run.id).order_by("-as_of").first()
         )
-        changed_ids = {
-            a.strategy_id for a in allocations
+        # Estrategias cuyo peso cambio desde el run anterior (incluye las deshabilitadas / eliminadas).
+        updated_since = {
+            a.strategy_id for a in portfolio.allocations.all()
             if previous_run is not None and a.updated_at > previous_run.as_of
         }
+        weights = {a.strategy_id: a.target_weight for a in allocations}
+        changed_ids = updated_since & set(weights)
 
         release_disabled_sleeves(portfolio, reference=f"run:{self.run.id}")
         cash_by_sleeve = sleeve_cash(portfolio)
         values = {sid: v["value"] for sid, v in sleeve_values(portfolio).items()}
-        weights = {a.strategy_id: a.target_weight for a in allocations}
-        reset, reset_reason = needs_portfolio_reset(
+        removed_ids = {sid for sid in updated_since - set(weights) if values.get(sid, Decimal("0")) != 0}
+        funding_plan = (
+            plan_incremental_funding(equity, values, weights, changed_ids, removed_ids)
+            if (changed_ids or removed_ids) else None
+        )
+        pending_funding = {int(k): Decimal(str(v)) for k, v in (portfolio.pending_sleeve_funding or {}).items()}
+        mode, reset_reason = portfolio_rebalance_mode(
             portfolio, values, weights, equity,
             is_rebalance_date=is_portfolio_rebalance_date(portfolio, run_date),
-            allocation_changed=bool(changed_ids),
+            changed_ids=changed_ids | removed_ids,
             force_rebalance=force_rebalance,
-            missing_sleeve=any(sid not in cash_by_sleeve for sid in weights),
+            missing_sleeve=any(sid not in cash_by_sleeve and sid not in changed_ids for sid in weights),
+            funding_pending=bool(pending_funding),
+            incremental_shortfall=bool(funding_plan and funding_plan.shortfall),
         )
+        reset = mode != "none"
         reset_sleeves = set()
-        if reset:
+        if mode == "full":
             for a in allocations:
                 transfer = equity * a.target_weight - values.get(a.strategy_id, Decimal("0"))
                 if abs(transfer) >= Decimal("0.01"):
                     add_entry(portfolio, a.strategy_id, "transfer", transfer,
                               reference=f"run:{self.run.id}:{reset_reason}")
                     reset_sleeves.add(a.strategy_id)
+            pending_funding = {}
+        elif mode == "incremental":
+            for sid, transfer in funding_plan.transfers.items():
+                add_entry(portfolio, sid, "transfer", transfer, reference=f"run:{self.run.id}:{reset_reason}")
+                if sid in weights:
+                    reset_sleeves.add(sid)
+            # El faltante queda para la proxima fecha de rebalanceo del portafolio.
+            pending_funding = {
+                sid: amount for sid, amount in pending_funding.items()
+                if sid in weights and sid not in changed_ids
+            }
+            pending_funding.update(funding_plan.shortfall)
+        if reset:
             values = {sid: v["value"] for sid, v in sleeve_values(portfolio).items()}
+        new_pending = {str(sid): str(amount) for sid, amount in pending_funding.items()}
+        if new_pending != (portfolio.pending_sleeve_funding or {}):
+            portfolio.pending_sleeve_funding = new_pending
+            Portfolio.objects.filter(pk=portfolio.pk).update(pending_sleeve_funding=new_pending)
 
         self.run.decisions = {
             **(self.run.decisions or {}),
             "portfolio_reset": reset_reason if reset else None,
+            "rebalance_mode": mode,
+            "incremental_funding": None if mode != "incremental" else {
+                "unassigned_cash": float(funding_plan.unassigned_cash),
+                "released": float(funding_plan.released),
+                "needed": float(funding_plan.needed),
+                "funded": float(funding_plan.funded),
+                "transfers": {str(k): float(v) for k, v in funding_plan.transfers.items()},
+                "shortfall": {str(k): float(v) for k, v in funding_plan.shortfall.items()},
+            },
+            "pending_sleeve_funding": {k: float(v) for k, v in new_pending.items()},
             "sleeves": {
                 str(a.strategy_id): {
                     "value": float(values.get(a.strategy_id, Decimal("0"))),

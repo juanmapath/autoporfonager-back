@@ -96,6 +96,14 @@ FIXED_SCHEDULES = [
         "description": "Plan del día (08:00 NY): hora de cierre NYSE de hoy, horario de cada paso y alerta si algún paso no tiene schedule para ese cierre.",
     },
     {
+        "name": "[Daily] Broker Health Check (API key & account)",
+        "task": "broker_health_check",
+        "minute": "00",
+        "hour": "09",
+        "day_of_week": "1-5",
+        "description": "Ping de inicio de jornada (09:00 NY) a cada cuenta Alpaca: avisa por Telegram si la API key fue revocada o la cuenta no puede operar.",
+    },
+    {
         "name": "[Weekly] Fundamentals Data Sync (Ranked Universe)",
         "task": "sync_fundamentals_universe",
         "minute": "00",

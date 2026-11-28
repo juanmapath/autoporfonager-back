@@ -9,9 +9,10 @@ Nivel 2 - Bot (capital entre los activos del bot): parametros de la version
     definidos heredan los del portafolio.
 """
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Dict, Optional, Tuple
+from decimal import ROUND_DOWN
+from typing import Dict, Iterable, Optional, Tuple
 
 from apps.portfolios.models import Portfolio
 from core.market_time import is_last_business_day
@@ -33,6 +34,55 @@ def is_portfolio_rebalance_date(portfolio: Portfolio, as_of_date: date) -> bool:
 
 # Nombre anterior, conservado por compatibilidad.
 is_periodic_rebalance_date = is_portfolio_rebalance_date
+
+
+_PERIOD_MONTHS = {"quarterly": (3, 6, 9, 12), "quarterly_earnings": (2, 5, 8, 11)}
+
+
+def _trading_days(start: date, end: date):
+    """Sesiones NYSE entre start y end (ambos incluidos); sin calendario, lunes a viernes."""
+    try:
+        import pandas_market_calendars as mcal
+        schedule = mcal.get_calendar("XNYS").schedule(start_date=start, end_date=end)
+        return [ts.date() for ts in schedule.index]
+    except Exception:
+        days, d = [], start
+        while d <= end:
+            if d.weekday() < 5:
+                days.append(d)
+            d += timedelta(days=1)
+        return days
+
+
+def next_trading_day(from_date: date) -> date:
+    """Primera sesion NYSE en o despues de `from_date`."""
+    days = _trading_days(from_date, from_date + timedelta(days=14))
+    return days[0] if days else from_date
+
+
+def next_portfolio_rebalance_date(portfolio: Portfolio, from_date: date, horizon_days: int = 200) -> Optional[date]:
+    """
+    Primera fecha >= `from_date` en la que `is_portfolio_rebalance_date` es True (misma regla:
+    ultima sesion de la semana / mes / trimestre). None con frecuencia `never`.
+    Pide el calendario una sola vez en lugar de evaluar dia por dia.
+    """
+    freq = portfolio.rebalance_frequency
+    if freq == "never":
+        return None
+    days = _trading_days(from_date, from_date + timedelta(days=horizon_days))
+    for d, nxt in zip(days, days[1:]):
+        if freq == "daily":
+            return d
+        if freq == "weekly":
+            same_period = nxt.isocalendar()[:2] == d.isocalendar()[:2]
+        else:
+            same_period = (nxt.year, nxt.month) == (d.year, d.month)
+        if same_period:
+            continue
+        if freq in _PERIOD_MONTHS and d.month not in _PERIOD_MONTHS[freq]:
+            continue
+        return d
+    return None
 
 
 @dataclass(frozen=True)
@@ -116,6 +166,136 @@ def needs_portfolio_reset(
         if drift > portfolio.rebalance_tolerance:
             return True, "portfolio_band_exceeded"
     return False, "within_band"
+
+
+def band_exceeded(portfolio: Portfolio, sleeve_values: Dict[int, Decimal],
+                  target_weights: Dict[int, Decimal], equity: Decimal) -> bool:
+    """True si alguna manga de `target_weights` se desvia de su peso mas que la tolerancia del portafolio."""
+    if equity <= 0:
+        return False
+    for sid, target_w in target_weights.items():
+        actual_w = sleeve_values.get(sid, Decimal("0")) / equity
+        gap = abs(actual_w - target_w)
+        if portfolio.rebalance_tolerance_mode == "relative":
+            drift = (gap / target_w) if target_w > 0 else (Decimal("1") if gap > 0 else Decimal("0"))
+        else:
+            drift = gap
+        if drift > portfolio.rebalance_tolerance:
+            return True
+    return False
+
+
+CENT = Decimal("0.01")
+
+
+@dataclass
+class FundingPlan:
+    """
+    Reajuste incremental por cambio de pesos: solo se mueven las mangas que cambian.
+      transfers: {strategy_id: importe} (negativo = se recorta / libera, positivo = recibe)
+      shortfall: {strategy_id: importe que no se pudo fondear con la caja disponible}
+    """
+    unassigned_cash: Decimal
+    released: Decimal
+    needed: Decimal
+    funded: Decimal
+    transfers: Dict[int, Decimal]
+    shortfall: Dict[int, Decimal]
+
+    @property
+    def shortfall_total(self) -> Decimal:
+        return sum(self.shortfall.values(), Decimal("0"))
+
+
+def plan_incremental_funding(
+    equity: Decimal,
+    sleeve_values: Dict[int, Decimal],
+    target_weights: Dict[int, Decimal],
+    changed_ids: Iterable[int],
+    removed_ids: Iterable[int] = (),
+) -> FundingPlan:
+    """
+    Caja disponible = caja no asignada (equity - suma de mangas) + lo que liberan las mangas que bajan
+    de peso (exceso sobre equity x peso nuevo) + el valor de las mangas eliminadas.
+    Las mangas que suben reciben hasta equity x peso nuevo; si la caja no alcanza se reparte pro-rata
+    a lo que necesita cada una y el resto queda como faltante (se completa en el proximo rebalanceo
+    del portafolio). Las mangas sin cambio no se tocan.
+    """
+    changed = set(changed_ids)
+    unassigned = max(equity - sum(sleeve_values.values(), Decimal("0")), Decimal("0"))
+    releases: Dict[int, Decimal] = {}
+    needs: Dict[int, Decimal] = {}
+    for sid in changed:
+        if sid not in target_weights:
+            continue
+        target = equity * target_weights[sid]
+        current = sleeve_values.get(sid, Decimal("0"))
+        if current > target:
+            releases[sid] = current - target
+        elif target > current:
+            needs[sid] = target - current
+    for sid in set(removed_ids) - set(target_weights):
+        value = sleeve_values.get(sid, Decimal("0"))
+        if value > 0:
+            releases[sid] = value
+
+    released = sum(releases.values(), Decimal("0"))
+    needed = sum(needs.values(), Decimal("0"))
+    pool = unassigned + released
+    ratio = Decimal("1") if needed <= pool or needed == 0 else pool / needed
+
+    transfers = {sid: -r.quantize(CENT) for sid, r in releases.items() if r.quantize(CENT) != 0}
+    shortfall: Dict[int, Decimal] = {}
+    for sid, need in needs.items():
+        funded = (need * ratio).quantize(CENT, rounding=ROUND_DOWN)
+        if funded != 0:
+            transfers[sid] = funded
+        missing = (need - funded).quantize(CENT)
+        if missing >= CENT:
+            shortfall[sid] = missing
+    funded_total = sum((v for v in transfers.values() if v > 0), Decimal("0"))
+    return FundingPlan(unassigned, released, needed, funded_total, transfers, shortfall)
+
+
+def portfolio_rebalance_mode(
+    portfolio: Portfolio,
+    sleeve_values: Dict[int, Decimal],
+    target_weights: Dict[int, Decimal],
+    equity: Decimal,
+    is_rebalance_date: bool,
+    changed_ids: Iterable[int] = (),
+    force_rebalance: bool = False,
+    missing_sleeve: bool = False,
+    funding_pending: bool = False,
+    incremental_shortfall: bool = False,
+) -> Tuple[str, str]:
+    """
+    Como se reajusta el capital entre mangas en este run: ("full" | "incremental" | "none", motivo).
+      1. rebalanceo manual                                     -> full, "manual_rebalance"
+      2. manga sin cuenta que no viene de un cambio de pesos   -> full, "allocation_change"
+      3. fecha de rebalanceo del portafolio:
+           faltante de fondeo pendiente de un cambio anterior, o el cambio de hoy no alcanza
+           con la caja disponible                              -> full, "funding_catch_up"
+           alguna manga SIN cambio fuera de banda              -> full, "portfolio_band_exceeded"
+      4. cambio de pesos                                       -> incremental, "allocation_change"
+      5. nada                                                  -> none
+    """
+    changed = set(changed_ids)
+    if force_rebalance:
+        return "full", "manual_rebalance"
+    if missing_sleeve:
+        return "full", "allocation_change"
+    if is_rebalance_date and equity > 0:
+        if funding_pending or (changed and incremental_shortfall):
+            return "full", "funding_catch_up"
+        unchanged = {sid: w for sid, w in target_weights.items() if sid not in changed}
+        if band_exceeded(portfolio, sleeve_values, unchanged, equity):
+            return "full", "portfolio_band_exceeded"
+    if changed:
+        return "incremental", "allocation_change"
+    if not is_rebalance_date or equity <= 0:
+        return "none", "no_reset"
+    return "none", "within_band"
 
 
 def decide_position_trade(

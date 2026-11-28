@@ -6,7 +6,9 @@ from django.shortcuts import get_object_or_404
 from decimal import Decimal
 
 from apps.portfolios.models import Portfolio, Allocation, AllocationChange
-from apps.portfolios.serializers import PortfolioSerializer, AllocationSerializer
+from apps.portfolios.serializers import (
+    PortfolioSerializer, AllocationSerializer, AllocationChangeSerializer, pending_changes_payload,
+)
 from apps.brokers.models import BrokerAccount
 from apps.brokers.serializers import BrokerAccountSerializer
 from apps.accounting.models import LogicalPosition
@@ -79,30 +81,71 @@ class PortfolioViewSet(viewsets.ModelViewSet):
             allocs = portfolio.allocations.all()
             return Response(AllocationSerializer(allocs, many=True).data)
 
-        # PUT: Update allocations
-        alloc_data = request.data.get("allocations", [])
-        total_weight = sum(Decimal(str(item.get("target_weight", 0))) for item in alloc_data)
-        if total_weight > Decimal("1.0001"):
-            return Response({"error": f"Total weight cannot exceed 100% (got {total_weight * 100}%)"}, status=400)
+        # PUT: solo se aplican los pesos que cambian; apply_at decide cuándo (ver allocation_changes).
+        from apps.portfolios.allocation_changes import (
+            AllocationChangeError, preview_allocation_change, save_allocations,
+        )
+        items = request.data.get("allocations", [])
+        apply_at = request.data.get("apply_at") or "next_session"
+        try:
+            # El plan se calcula antes de guardar: describe lo que se hará con los valores actuales.
+            plan = preview_allocation_change(portfolio, items, apply_at=apply_at)
+            result = save_allocations(portfolio, items, apply_at=apply_at)
+        except AllocationChangeError as e:
+            return Response({"error": str(e)}, status=400)
 
-        active_broker = portfolio.broker_accounts.filter(trading_enabled=True).first()
-        saved = []
-        for item in alloc_data:
-            strat_id = item.get("strategy")
-            target_weight = Decimal(str(item.get("target_weight", 0)))
-            broker_acc_id = item.get("broker_account") or (active_broker.id if active_broker else None)
-            alloc, created = Allocation.objects.update_or_create(
-                portfolio=portfolio,
-                strategy_id=strat_id,
-                defaults={
-                    "target_weight": target_weight,
-                    "enabled": target_weight > 0,
-                    "broker_account_id": broker_acc_id,
-                }
+        portfolio.refresh_from_db()
+        return Response({
+            "apply_at": result["apply_at"],
+            "changed": result["changed"],
+            "plan": plan if result["changed"] else None,
+            "allocations": AllocationSerializer(portfolio.allocations.all(), many=True).data,
+            **pending_changes_payload(portfolio),
+        })
+
+    @action(detail=True, methods=["post"], url_path="allocations/preview")
+    def allocations_preview(self, request, pk=None):
+        """
+        Simula un cambio de pesos sin guardarlo: qué estrategias se recortan o reciben capital, el
+        faltante por falta de caja y la fecha de los movimientos. Acepta los mismos campos que el PUT
+        y `rebalance_frequency` opcional (frecuencia aún no guardada).
+        """
+        from apps.portfolios.allocation_changes import AllocationChangeError, preview_allocation_change
+        portfolio = self.get_object()
+        freq = request.data.get("rebalance_frequency")
+        if freq and freq not in dict(Portfolio.REBALANCE_FREQ_CHOICES):
+            return Response({"error": f"rebalance_frequency inválida: {freq}"}, status=400)
+        try:
+            plan = preview_allocation_change(
+                portfolio, request.data.get("allocations", []),
+                apply_at=request.data.get("apply_at") or "next_session", rebalance_frequency=freq,
             )
-            saved.append(alloc)
+        except AllocationChangeError as e:
+            return Response({"error": str(e)}, status=400)
+        return Response(plan)
 
-        return Response(AllocationSerializer(saved, many=True).data)
+    @action(detail=True, methods=["get"], url_path="allocation-changes")
+    def allocation_changes(self, request, pk=None):
+        """Cambios de peso pendientes (y su fecha estimada); ?history=1 incluye el historial."""
+        from apps.portfolios.allocation_changes import pending_changes_plan
+        portfolio = self.get_object()
+        data = pending_changes_payload(portfolio)
+        data["plan"] = pending_changes_plan(portfolio)
+        if request.query_params.get("history"):
+            history = portfolio.allocation_changes.select_related("strategy").order_by("-created_at")[:100]
+            data["history"] = AllocationChangeSerializer(history, many=True).data
+        return Response(data)
+
+    @action(detail=True, methods=["post"], url_path="allocation-changes/cancel")
+    def cancel_allocation_changes(self, request, pk=None):
+        """Cancela cambios pendientes: {"ids": [...]} o todos si no se envía `ids`."""
+        from apps.portfolios.allocation_changes import cancel_pending_changes
+        portfolio = self.get_object()
+        ids = request.data.get("ids")
+        if ids is not None and not isinstance(ids, list):
+            return Response({"error": "ids debe ser una lista"}, status=400)
+        cancelled = cancel_pending_changes(portfolio, ids)
+        return Response({"cancelled": cancelled, **pending_changes_payload(portfolio)})
 
     @action(detail=True, methods=["get", "post"], url_path="broker-accounts")
     def broker_accounts(self, request, pk=None):
@@ -113,14 +156,42 @@ class PortfolioViewSet(viewsets.ModelViewSet):
 
         # POST: Create and validate broker account
         from apps.brokers.serializers import BrokerAccountCreateSerializer
+        from apps.brokers.services import BrokerAccountMismatch
         serializer = BrokerAccountCreateSerializer(data=request.data)
         if serializer.is_valid():
             try:
                 account = serializer.create_for_portfolio(portfolio, serializer.validated_data)
                 return Response(BrokerAccountSerializer(account).data, status=status.HTTP_201_CREATED)
+            except BrokerAccountMismatch as e:
+                return Response({"error": str(e), "code": "account_mismatch"}, status=status.HTTP_409_CONFLICT)
             except Exception as e:
                 return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    @action(detail=True, methods=["post"], url_path="rotate-broker-key")
+    def rotate_broker_key(self, request, pk=None):
+        """
+        Rota la API key de la cuenta Alpaca vinculada. La key nueva debe ser de la MISMA cuenta Alpaca
+        (409 si es de otra: para cambiar de cuenta, POST broker-accounts con change_account=true).
+        Reemplaza la credencial anterior y no toca el capital inicial ni la fecha de vinculación.
+        """
+        from apps.brokers.services import BrokerAccountMismatch, rotate_alpaca_credential
+        portfolio = self.get_object()
+        account = portfolio.broker_accounts.filter(trading_enabled=True, provider="alpaca").first()
+        if not account:
+            return Response({"error": "No hay cuenta Alpaca activa vinculada a este portafolio."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            rotate_alpaca_credential(account, request.data.get("api_key", ""), request.data.get("secret_key", ""))
+        except BrokerAccountMismatch as e:
+            return Response({"error": str(e), "code": "account_mismatch"}, status=status.HTTP_409_CONFLICT)
+        except ValueError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        account.refresh_from_db()
+        return Response({
+            "success": True,
+            "account": BrokerAccountSerializer(account).data,
+            "portfolio": PortfolioSerializer(portfolio).data,
+        })
 
     @action(detail=False, methods=["post"], url_path="test-broker-connection")
     def test_broker_connection(self, request):
@@ -138,11 +209,11 @@ class PortfolioViewSet(viewsets.ModelViewSet):
     def sync_broker(self, request, pk=None):
         """Pings connected broker (e.g. Alpaca) to refresh latest equity, cash, and buying power."""
         portfolio = self.get_object()
-        account = portfolio.broker_accounts.filter(trading_enabled=True).first()
-        if not account or not account.credential:
-            return Response({"error": "No hay cuenta de broker conectada a este portafolio."}, status=status.HTTP_400_BAD_REQUEST)
+        from apps.brokers.services import has_usable_credential, sync_alpaca_account
 
-        from apps.brokers.services import sync_alpaca_account
+        account = portfolio.broker_accounts.filter(trading_enabled=True).first()
+        if not account or not has_usable_credential(account):
+            return Response({"error": "No hay cuenta de broker conectada a este portafolio."}, status=status.HTTP_400_BAD_REQUEST)
 
         if account.provider == "alpaca":
             # El capital inicial se fija al vincular el broker; aquí sólo se refrescan saldo y movimientos.
@@ -157,26 +228,96 @@ class PortfolioViewSet(viewsets.ModelViewSet):
             })
         return Response({"error": f"Proveedor '{account.provider}' no soportado para sincronización."}, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=True, methods=["post", "delete"], url_path="disconnect-broker")
+    @action(detail=True, methods=["get", "post", "delete"], url_path="disconnect-broker")
     def disconnect_broker(self, request, pk=None):
-        """Unlinks broker accounts and credentials from this portfolio."""
+        """
+        Desvincula el broker SIN borrar nada: las cuentas quedan desactivadas (`trading_enabled=False`)
+        con la credencial archivada (se borran los secretos), y se conservan posiciones lógicas, ledger,
+        órdenes y conciliaciones. El portafolio queda pausado (`trading_enabled=False`): no pasa a operar
+        como paper simulado. Volver a vincular la misma cuenta lo reactiva.
+
+        GET: vista previa para el front: posiciones abiertas y si ahora se pueden cerrar (mercado abierto
+        y antes del corte de envío).
+        POST: con posiciones abiertas exige `confirm=true` (409 si falta). Con `close_positions=true`
+        (solo en horario) envía las órdenes para cerrarlas antes de desvincular; la key se archiva
+        cuando `reconcile_broker_fills` concilia esas órdenes. Sin cerrar, las posiciones siguen
+        abiertas en el broker y el usuario debe cerrarlas allí si no quiere mantenerlas.
+        """
+        from apps.brokers.closeout import close_all_positions, close_window_status, positions_for_accounts, serialize_positions
+        from apps.brokers.services import disconnect_broker_account
+        from apps.notifications.telegram import send_to_telegram
+
+        def flag(name):
+            return str(request.data.get(name, request.query_params.get(name, ""))).lower() in ("1", "true", "yes")
+
         portfolio = self.get_object()
-        accounts = list(portfolio.broker_accounts.all())
+        accounts = list(portfolio.broker_accounts.filter(trading_enabled=True))
         if not accounts:
-            return Response({"message": "No hay cuentas vinculadas."}, status=status.HTTP_200_OK)
+            return Response({"message": "No hay cuentas vinculadas.", "open_positions": []}, status=status.HTTP_200_OK)
 
-        # Remove allocation associations
-        portfolio.allocations.update(broker_account=None)
+        open_positions = serialize_positions(positions_for_accounts(portfolio, accounts))
+        window = close_window_status()
+        keep_msg = (
+            f"Las {len(open_positions)} posiciones abiertas seguirán abiertas en el broker y la app dejará de "
+            "gestionarlas: ciérralas en el broker si no deseas mantenerlas."
+        )
+        preview = {
+            "open_positions": open_positions,
+            "market_open": window["market_open"],
+            "can_close_now": window["can_close_now"],
+            "close_unavailable_reason": window["reason"],
+            "warning": keep_msg if open_positions else "",
+        }
+        if request.method == "GET":
+            return Response(preview)
 
+        close = flag("close_positions")
+        if open_positions and not flag("confirm"):
+            return Response({
+                "error": "Confirmación requerida para desvincular un broker con posiciones abiertas.",
+                "code": "confirmation_required", **preview,
+            }, status=status.HTTP_409_CONFLICT)
+        if close and open_positions and not window["can_close_now"]:
+            return Response({
+                "error": f"No se pueden cerrar las posiciones ahora. {window['reason']}",
+                "code": "market_closed", **preview,
+            }, status=status.HTTP_400_BAD_REQUEST)
+
+        closeout = None
+        if close and open_positions:
+            # Con las cuentas aún activas: el dispatcher rechaza cuentas desvinculadas.
+            closeout = close_all_positions(portfolio, accounts)
+
+        paused = portfolio.trading_enabled
         for acc in accounts:
-            cred = acc.credential
-            acc.delete()
-            if cred:
-                cred.delete()
+            disconnect_broker_account(acc, archive_credential=closeout is None)
+            if paused:
+                acc.order_policy = {**acc.order_policy, "paused_portfolio": True}
+                acc.save(update_fields=["order_policy", "updated_at"])
+        if paused:
+            portfolio.trading_enabled = False
+            portfolio.save(update_fields=["trading_enabled"])
 
+        if closeout is not None:
+            warning = f"Se enviaron {len(closeout['orders'])} órdenes de cierre."
+            if closeout["errors"]:
+                warning += (" Algunas no se pudieron enviar y esas posiciones siguen abiertas en el broker: "
+                            + "; ".join(closeout["errors"]))
+        else:
+            warning = keep_msg if open_positions else ""
+        warning = (warning + " El portafolio queda pausado hasta que vuelvas a vincular la cuenta.").strip()
+
+        send_to_telegram(
+            f"⚠️ [BROKER DESVINCULADO] Portafolio: {portfolio.name}. "
+            f"Cuentas: {', '.join(a.display_name for a in accounts)}. {warning}"
+        )
+        portfolio.refresh_from_db()
         return Response({
             "success": True,
-            "message": "Broker desvinculado exitosamente.",
+            "message": "Broker desvinculado. El historial se conserva y el portafolio quedó pausado.",
+            "warning": warning,
+            "closed_positions": closeout,
+            "open_positions": open_positions if closeout is None else [],
             "portfolio": PortfolioSerializer(portfolio).data,
         })
 

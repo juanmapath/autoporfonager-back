@@ -1,6 +1,6 @@
 from rest_framework import serializers
 from decimal import Decimal
-from apps.portfolios.models import Portfolio, Allocation, RecommendedPortfolio, RecommendedAllocation
+from apps.portfolios.models import Portfolio, Allocation, AllocationChange, RecommendedPortfolio, RecommendedAllocation
 from apps.brokers.serializers import BrokerAccountSerializer
 from apps.strategies.serializers import StrategySerializer
 
@@ -55,9 +55,37 @@ class AllocationSerializer(serializers.ModelSerializer):
         return None if sleeve is None else float(round(sleeve[1] - obj.target_weight, 4))
 
 
+class AllocationChangeSerializer(serializers.ModelSerializer):
+    strategy_name = serializers.CharField(source="strategy.name", read_only=True)
+    strategy_slug = serializers.CharField(source="strategy.slug", read_only=True)
+
+    class Meta:
+        model = AllocationChange
+        fields = [
+            "id", "strategy", "strategy_name", "strategy_slug", "old_weight", "new_weight",
+            "source", "apply_mode", "status", "applied", "effective_at", "resolved_at", "created_at",
+        ]
+        read_only_fields = fields
+
+
+def pending_changes_payload(portfolio) -> dict:
+    """Cambios de peso pendientes y cuándo se aplicarían (fecha NY estimada y motivo)."""
+    from apps.portfolios.allocation_changes import estimated_apply_date, pending_changes
+    changes = list(pending_changes(portfolio))
+    apply_date, trigger = estimated_apply_date(portfolio) if changes else (None, None)
+    return {
+        "pending_changes": AllocationChangeSerializer(changes, many=True).data,
+        "estimated_apply_date": apply_date.isoformat() if apply_date else None,
+        "apply_trigger": trigger,
+    }
+
+
 class PortfolioSerializer(serializers.ModelSerializer):
     allocations = AllocationSerializer(many=True, read_only=True)
-    broker_accounts = BrokerAccountSerializer(many=True, read_only=True)
+    pending_allocation_changes = serializers.SerializerMethodField()
+    # Solo las cuentas activas: las desvinculadas (trading_enabled=False) se conservan como historial
+    # y se listan en GET broker-accounts, pero no cuentan como broker conectado.
+    broker_accounts = serializers.SerializerMethodField()
     current_value = serializers.SerializerMethodField()
     equity_source = serializers.SerializerMethodField()
     equity_synced_at = serializers.SerializerMethodField()
@@ -74,11 +102,12 @@ class PortfolioSerializer(serializers.ModelSerializer):
             "trading_enabled", "rebalance_frequency", "rebalance_tolerance", "rebalance_tolerance_mode",
             "cash_sweep_enabled", "cash_sweep_symbol", "cash_sweep_buffer_pct", "cash_sweep_min_trade_usd",
             "max_gross_allocation", "paper_initial_capital",
-            "follows", "rebalance_pending", "allocations", "broker_accounts",
+            "follows", "rebalance_pending", "pending_sleeve_funding", "allocations", "pending_allocation_changes",
+            "broker_accounts",
             "current_value", "equity_source", "equity_synced_at", "initial_value", "net_contributions", "total_pnl", "total_return_pct", "primary_broker",
             "created_at",
         ]
-        read_only_fields = ["id", "user", "created_at"]
+        read_only_fields = ["id", "user", "created_at", "pending_sleeve_funding"]
 
     def _equity(self, obj):
         # Saldo del broker si está sincronizado; si no, equity contable (sin refrescar cotizaciones).
@@ -87,6 +116,9 @@ class PortfolioSerializer(serializers.ModelSerializer):
             from apps.accounting.services import portfolio_equity
             cache[obj.pk] = portfolio_equity(obj, refresh=False)
         return cache[obj.pk]
+
+    def get_pending_allocation_changes(self, obj):
+        return pending_changes_payload(obj)
 
     def get_current_value(self, obj):
         return float(self._equity(obj)["equity"])
@@ -114,6 +146,9 @@ class PortfolioSerializer(serializers.ModelSerializer):
         # Rendimiento ponderado en el tiempo: no se ve afectado por depósitos ni retiros.
         from apps.accounting.services import equity_series, time_weighted_return
         return float(round(time_weighted_return(equity_series(obj)) * 100, 2))
+
+    def get_broker_accounts(self, obj):
+        return BrokerAccountSerializer(obj.broker_accounts.filter(trading_enabled=True), many=True).data
 
     def get_primary_broker(self, obj):
         b = obj.broker_accounts.filter(trading_enabled=True).first()
