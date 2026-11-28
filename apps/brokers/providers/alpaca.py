@@ -80,12 +80,14 @@ def test_alpaca_credentials(api_key: str, secret_key: str, environment: str = "p
             return {
                 "success": False,
                 "error": f"Error de autenticación Alpaca ({response.status_code}): {msg}",
+                "http_status": response.status_code,
             }
         else:
             msg = data.get("message") or response.text
             return {
                 "success": False,
                 "error": f"Error del servidor Alpaca ({response.status_code}): {msg}",
+                "http_status": response.status_code,
             }
     except requests.exceptions.Timeout:
         return {"success": False, "error": "Tiempo de espera agotado al conectar con los servidores de Alpaca."}

@@ -26,7 +26,7 @@ from apps.trading.pipeline import (
 )
 from apps.accounting.models import LogicalPosition, EquitySnapshot
 from apps.accounting.services import portfolio_equity
-from apps.brokers.services import sync_alpaca_account
+from apps.brokers.services import BrokerUnavailable, sync_alpaca_account, sync_broker_for_trading
 from core.locks import redis_lock
 from core.market_time import get_market_hours, get_ny_now
 from core.money import quantize_amount
@@ -442,13 +442,18 @@ def _orchestrate_portfolio_runs():
                 try:
                     # Dimensionar sobre el capital real: saldo del broker recién sincronizado
                     # (o contabilidad interna sin broker).
-                    broker = p.broker_accounts.filter(trading_enabled=True).first()
-                    if broker and broker.provider == "alpaca":
-                        sync_alpaca_account(broker)
+                    # Si el broker live/auto no sincroniza (key revocada, cuenta cerrada) o está
+                    # desvinculado, lanza BrokerUnavailable: hoy no se opera ese portafolio.
+                    sync_broker_for_trading(p)
                     equity = portfolio_equity(p)
                     run.equity_base = equity["equity"]
                     run.decisions = {"equity_source": equity["source"]}
                     run.save(update_fields=["equity_base", "decisions"])
+
+                    # Cambios de peso "next_rebalance": se aplican en fecha de rebalanceo del portafolio
+                    # (o con rebalanceo manual) antes del allocator, que hace el reajuste hoy mismo.
+                    from apps.portfolios.allocation_changes import apply_pending_allocation_changes
+                    apply_pending_allocation_changes(p, today_ny)
 
                     allocator = PortfolioAllocator(run)
                     intents = allocator.generate_targets_and_intents()
@@ -466,8 +471,12 @@ def _orchestrate_portfolio_runs():
                     # El run queda `failed`: el despacho lo ignora y el fallback puede reintentarlo.
                     logger.error(f"Orquestación falló para portafolio '{p.name}' (id={p.id}): {e}")
                     run.status = "failed"
-                    run.save(update_fields=["status"])
+                    run.decisions = {**(run.decisions or {}), "failure_reason": f"{type(e).__name__}: {e}"}
+                    run.save(update_fields=["status", "decisions"])
                     failed.append(f"{p.id}: {type(e).__name__}: {e}")
+                    if isinstance(e, BrokerUnavailable):
+                        from apps.notifications.telegram import send_to_telegram
+                        send_to_telegram(f"🚨 [SIN OPERAR HOY] Portafolio: {p.name}. {e}")
 
         metrics.update({"portfolios": portfolios.count(), "runs": created_runs, "failed": len(failed)})
         if failed:
@@ -804,18 +813,17 @@ def reconcile_broker_fills():
     dispatcher = OrderDispatcher()
     reconciled_fills = 0
     synced_accounts = set()
+    errors = []  # se avisan juntas por Telegram al final: una orden sin conciliar no puede pasar en silencio
 
     for order in pending_orders:
         account = order.broker_account
-        if not account or not account.credential:
-            continue
-
-        creds = account.credential.get_secrets()
+        creds = account.credential.get_secrets() if account and account.credential else {}
         api_key = creds.get("key_id") or creds.get("api_key")
         api_secret = creds.get("secret_key") or creds.get("secret")
-        is_paper = account.environment == "paper"
+        is_paper = account.environment == "paper" if account else True
 
         if not api_key or not api_secret:
+            errors.append(f"{order.client_order_id} ({order.instrument.symbol}): la cuenta no tiene credenciales para consultar Alpaca")
             continue
 
         try:
@@ -868,7 +876,16 @@ def reconcile_broker_fills():
 
         except Exception as e:
             logger.error(f"Error reconciling order {order.id} ({order.broker_order_id}): {e}")
+            errors.append(f"{order.client_order_id} ({order.instrument.symbol}): {e}")
 
+    if errors:
+        from apps.notifications.telegram import send_to_telegram
+        lines = ["🚨 [CONCILIACIÓN DE FILLS] Órdenes sin conciliar:"] + [f"- {x}" for x in errors]
+        send_to_telegram("\n".join(lines))
+
+    # Cuentas desvinculadas con cierre de posiciones: su key se archiva cuando ya no hay órdenes abiertas.
+    from apps.brokers.services import archive_credentials_after_closeout
+    archive_credentials_after_closeout()
     return f"Reconciled {reconciled_fills} fills across {len(synced_accounts)} broker accounts"
 
 
@@ -912,12 +929,14 @@ def reconcile_positions_vs_broker():
     accounts_with_mismatch = 0
 
     for account in accounts:
-        if not account.credential:
-            continue
-        creds = account.credential.get_secrets()
+        creds = account.credential.get_secrets() if account.credential else {}
         api_key = creds.get("key_id") or creds.get("api_key")
         api_secret = creds.get("secret_key") or creds.get("secret")
         if not api_key or not api_secret:
+            send_to_telegram(
+                f"🚨 [CONCILIACIÓN] Portafolio: {account.portfolio.name}. Broker: {account.display_name}: "
+                "cuenta auto sin credenciales de Alpaca, no se pudo conciliar."
+            )
             continue
 
         try:
@@ -925,6 +944,10 @@ def reconcile_positions_vs_broker():
             broker_qty = {p.symbol: Decimal(str(p.qty)) for p in client.get_all_positions()}
         except Exception as e:
             logger.error(f"Error fetching Alpaca positions for {account.display_name}: {e}")
+            send_to_telegram(
+                f"🚨 [CONCILIACIÓN] Portafolio: {account.portfolio.name}. Broker: {account.display_name}: "
+                f"no se pudieron leer las posiciones de Alpaca ({e})."
+            )
             continue
 
         logical_rows = (

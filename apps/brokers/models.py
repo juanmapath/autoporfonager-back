@@ -31,6 +31,16 @@ class BrokerCredential(TimeStampedModel):
             return {}
         return decrypt_json(bytes(self.secret_encrypted))
 
+    @property
+    def is_archived(self) -> bool:
+        """Credencial archivada al desvincular: se conserva el registro (huella) pero no los secretos."""
+        return not self.secret_encrypted
+
+    def archive(self):
+        """Borra los secretos cifrados y conserva el registro y la huella para auditoría."""
+        self.secret_encrypted = b""
+        self.save(update_fields=["secret_encrypted", "updated_at"])
+
     def __str__(self):
         return f"{self.user.email} - {self.provider} ({self.environment}) [***{self.key_fingerprint}]"
 

@@ -242,7 +242,7 @@ def test_orchestration_sizes_on_synced_broker_equity():
         account.save()
         return {"success": True}
 
-    with patch("apps.trading.tasks.sync_alpaca_account", side_effect=fake_sync):
+    with patch("apps.brokers.services.sync_alpaca_account", side_effect=fake_sync):
         orchestrate_portfolio_runs()
 
     run = RebalanceRun.objects.get(portfolio=port)

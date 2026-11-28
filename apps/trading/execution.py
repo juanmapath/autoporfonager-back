@@ -30,6 +30,12 @@ class OrderDispatcher:
         side = "buy" if intent.net_delta_qty > 0 else "sell"
         abs_qty = abs(intent.net_delta_qty)
 
+        # 0. Un portafolio con broker desvinculado no pasa en silencio a paper simulado.
+        if broker_account is not None and not broker_account.trading_enabled:
+            self._refuse(intent, f"la cuenta {broker_account.display_name} está desvinculada (trading desactivado)")
+        if broker_account is None and portfolio.broker_accounts.exists():
+            self._refuse(intent, "el portafolio tiene un broker desvinculado y el intent no tiene cuenta activa")
+
         # 1. Check if execution is AUTO (Alpaca)
         if broker_account and broker_account.execution_mode == "auto":
             return self._dispatch_alpaca_market(intent, side, abs_qty)
@@ -41,6 +47,15 @@ class OrderDispatcher:
         # 3. Otherwise, PAPER Portfolio
         else:
             return self._dispatch_paper(intent, side, abs_qty)
+
+    def _refuse(self, intent: OrderIntent, reason: str):
+        """Cancela el intent sin enviar nada, avisa por Telegram y lanza un error claro."""
+        intent.status = "cancelled"
+        intent.save(update_fields=["status"])
+        msg = (f"🚨 [ORDEN NO ENVIADA] Portafolio: {intent.run.portfolio.name}. "
+               f"{intent.instrument.symbol} {intent.net_delta_qty}: {reason}.")
+        send_to_telegram(msg)
+        raise RuntimeError(f"Order not dispatched for {intent.idempotency_key}: {reason}")
 
     def _dispatch_alpaca_market(self, intent: OrderIntent, side: str, qty: Decimal) -> Order:
         """
@@ -59,6 +74,12 @@ class OrderDispatcher:
             intent.run.save(update_fields=["status"])
             send_to_telegram(f"🚨 [MISSED CUTOFF] Orden cancelada para {intent.instrument.symbol}. {reason}")
             raise RuntimeError(f"Order rejected for safety: {reason}")
+
+        # Una cuenta auto sin credenciales utilizables (p. ej. archivadas) no se marca "accepted":
+        # la orden no existiría en Alpaca y la contabilidad esperaría un fill que nunca llega.
+        from apps.brokers.services import has_usable_credential
+        if not has_usable_credential(intent.broker_account):
+            self._refuse(intent, f"la cuenta {intent.broker_account.display_name} no tiene credenciales de Alpaca")
 
         order = Order.objects.create(
             intent=intent,
@@ -80,33 +101,33 @@ class OrderDispatcher:
             api_secret = creds.get("secret_key") or creds.get("secret")
             is_paper = intent.broker_account.environment == "paper"
 
-            if api_key and api_secret:
-                from alpaca.trading.client import TradingClient
-                from alpaca.trading.requests import MarketOrderRequest
-                from alpaca.trading.enums import OrderSide, TimeInForce
+            from alpaca.trading.client import TradingClient
+            from alpaca.trading.requests import MarketOrderRequest
+            from alpaca.trading.enums import OrderSide, TimeInForce
 
-                client = TradingClient(api_key, api_secret, paper=is_paper)
-                req = MarketOrderRequest(
-                    symbol=intent.instrument.symbol,
-                    qty=float(qty),
-                    side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
-                    time_in_force=TimeInForce.DAY,
-                    client_order_id=intent.idempotency_key,
-                )
+            client = TradingClient(api_key, api_secret, paper=is_paper)
+            req = MarketOrderRequest(
+                symbol=intent.instrument.symbol,
+                qty=float(qty),
+                side=OrderSide.BUY if side == "buy" else OrderSide.SELL,
+                time_in_force=TimeInForce.DAY,
+                client_order_id=intent.idempotency_key,
+            )
 
-                alpaca_res = client.submit_order(order_data=req)
-                order.broker_order_id = str(alpaca_res.id)
-                order.status = "accepted"
-                order.save(update_fields=["broker_order_id", "status"])
-            else:
-                logger.warning(f"No Alpaca API credentials configured for {intent.broker_account}. Marked accepted for mock.")
-                order.status = "accepted"
-                order.save(update_fields=["status"])
+            alpaca_res = client.submit_order(order_data=req)
+            order.broker_order_id = str(alpaca_res.id)
+            order.status = "accepted"
+            order.save(update_fields=["broker_order_id", "status"])
 
         except Exception as e:
             logger.error(f"Alpaca order dispatch failed for {intent.idempotency_key}: {e}")
             order.status = "rejected"
             order.save(update_fields=["status"])
+            send_to_telegram(
+                f"🚨 [ORDEN RECHAZADA] Portafolio: {intent.run.portfolio.name}. "
+                f"Broker: {intent.broker_account.display_name}. {side.upper()} {qty} {intent.instrument.symbol}. "
+                f"Error: {e}"
+            )
 
         intent.status = "dispatched"
         intent.save(update_fields=["status"])

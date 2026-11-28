@@ -2,7 +2,7 @@ from django.db import models
 from django.db.models import Q
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from core.models import TimeStampedModel, ImmutableModel
+from core.models import TimeStampedModel
 from apps.strategies.models import Strategy, StrategyVersion
 
 
@@ -83,6 +83,9 @@ class Portfolio(TimeStampedModel):
     paper_commission_model = models.JSONField(default=dict, blank=True)
     follows = models.ForeignKey(RecommendedPortfolio, on_delete=models.SET_NULL, null=True, blank=True)
     rebalance_pending = models.BooleanField(default=False)
+    # Faltante de fondeo de un cambio de pesos incremental: {strategy_id: importe}. Se completa con un
+    # reajuste completo en la proxima fecha de rebalanceo del portafolio (o un rebalanceo manual).
+    pending_sleeve_funding = models.JSONField(default=dict, blank=True)
     # Cash sweep: invierte en T-bills el efectivo libre (ver apps/trading/cash_sweep.py)
     cash_sweep_enabled = models.BooleanField(default=False)
     cash_sweep_symbol = models.CharField(
@@ -220,11 +223,29 @@ class Allocation(TimeStampedModel):
         return f"{self.portfolio.name} -> {self.strategy.slug}: {self.target_weight * 100}%"
 
 
-class AllocationChange(ImmutableModel):
+class AllocationChange(TimeStampedModel):
+    """
+    Cambio de peso de una estrategia. Registro de auditoria: no se borra, solo cambia de estado.
+      - apply_mode="next_session": se aplico al guardar (status="applied" desde el inicio).
+      - apply_mode="next_rebalance": queda "pending" hasta la proxima fecha de rebalanceo del
+        portafolio (o un rebalanceo manual); un cambio nuevo para la misma estrategia lo deja
+        "superseded" y el usuario puede cancelarlo ("cancelled").
+    `applied` se mantiene por compatibilidad y equivale a status == "applied".
+    """
     SOURCE_CHOICES = (
         ("user", "User Request"),
         ("recommended_follow", "Follow Recommended Portfolio"),
         ("admin", "Admin Override"),
+    )
+    APPLY_MODE_CHOICES = (
+        ("next_session", "Next session"),
+        ("next_rebalance", "Next portfolio rebalance"),
+    )
+    STATUS_CHOICES = (
+        ("pending", "Pending"),
+        ("applied", "Applied"),
+        ("superseded", "Superseded by a newer change"),
+        ("cancelled", "Cancelled"),
     )
     portfolio = models.ForeignKey(Portfolio, on_delete=models.CASCADE, related_name="allocation_changes")
     strategy = models.ForeignKey(Strategy, on_delete=models.CASCADE)
@@ -233,6 +254,21 @@ class AllocationChange(ImmutableModel):
     source = models.CharField(max_length=32, choices=SOURCE_CHOICES, default="user")
     effective_at = models.DateTimeField()
     applied = models.BooleanField(default=False)
+    apply_mode = models.CharField(max_length=16, choices=APPLY_MODE_CHOICES, default="next_session")
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default="pending", db_index=True)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["portfolio", "strategy"],
+                condition=Q(status="pending"),
+                name="one_pending_allocation_change_per_strategy",
+            )
+        ]
+
+    def delete(self, *args, **kwargs):
+        raise ValidationError("AllocationChange is an audit record and cannot be deleted; cancel it instead.")
 
     def __str__(self):
-        return f"Change {self.portfolio.name} {self.strategy.slug}: {self.old_weight} -> {self.new_weight} at {self.effective_at}"
+        return f"Change {self.portfolio.name} {self.strategy.slug}: {self.old_weight} -> {self.new_weight} [{self.status}]"
