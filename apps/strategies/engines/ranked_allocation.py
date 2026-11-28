@@ -44,6 +44,16 @@ class RankedAllocationEngine(BaseEngine):
             "strategy_name": str (optional, required if mode == "strategy"),
             "params": dict (optional)
         }
+
+    Parametros internos opcionales (los pasa el backtest de ranking, 05a §3; sin ellos el vivo
+    se comporta exactamente como antes):
+      - _as_of: date de la evaluacion (por defecto hoy)
+      - _instruments: {sym: Instrument} precargados (por defecto consulta a la base)
+      - _statements: {sym: [FundamentalStatement]} precargados; se filtran por available_at <= _as_of
+      - _sub_signals: {sym: (sigs, ind)} senales de la sub-estrategia ya calculadas hasta _as_of
+      - _partial_universe: "cash" -> si hay menos activos que rank_weights, se usan los primeros N
+        pesos sin renormalizar y el resto queda en caja (activo que aun no existe en el backtest).
+        Por defecto (o "equal") se mantiene el reparto en pesos iguales de siempre.
     """
 
     def compute_signal(
@@ -76,16 +86,23 @@ class RankedAllocationEngine(BaseEngine):
         # If the user didn't specify rank_weights or length mismatch, distribute equally
         if len(rank_weights_input) == n_assets:
             rank_weights = [Decimal(str(w)) for w in rank_weights_input]
+        elif params.get("_partial_universe") == "cash" and len(rank_weights_input) > n_assets:
+            rank_weights = [Decimal(str(w)) for w in rank_weights_input[:n_assets]]
         else:
             eq_weight = Decimal("1.0") / Decimal(str(n_assets))
             rank_weights = [eq_weight] * n_assets
 
         # 2. Gather Metric Contexts for each asset
-        as_of_today = timezone.now().date()
+        as_of_today = self._as_of_date(params.get("_as_of"))
+        injected_instruments = params.get("_instruments")
+        injected_statements = params.get("_statements")
         asset_contexts: Dict[str, MetricContext] = {}
 
         for sym, df in ohlcv_data.items():
-            inst = Instrument.objects.filter(symbol=sym).first()
+            if injected_instruments is not None:
+                inst = injected_instruments.get(sym)
+            else:
+                inst = Instrument.objects.filter(symbol=sym).first()
             if not inst:
                 continue
 
@@ -95,12 +112,19 @@ class RankedAllocationEngine(BaseEngine):
                 price = float(df["Close"].iloc[-1])
 
             # Fetch available fundamentals point-in-time
-            stmts = list(
-                FundamentalStatement.objects.filter(
-                    instrument=inst,
-                    available_at__lte=as_of_today,
-                ).order_by("-period_end")[:12]
-            )
+            if injected_statements is not None:
+                stmts = sorted(
+                    (st for st in (injected_statements.get(sym) or [])
+                     if st.available_at is not None and st.available_at <= as_of_today),
+                    key=lambda st: st.period_end, reverse=True,
+                )[:12]
+            else:
+                stmts = list(
+                    FundamentalStatement.objects.filter(
+                        instrument=inst,
+                        available_at__lte=as_of_today,
+                    ).order_by("-period_end")[:12]
+                )
 
             asset_contexts[sym] = MetricContext(
                 instrument=inst,
@@ -183,6 +207,7 @@ class RankedAllocationEngine(BaseEngine):
         targets: Dict[str, Decimal] = {}
         diagnostics: Dict[str, Any] = {}
 
+        injected_sub_signals = params.get("_sub_signals") or {}
         underlying_strat_func = None
         if exec_mode == "strategy" and underlying_strat_name:
             underlying_strat_func = STRATEGY_MAP.get(underlying_strat_name)
@@ -196,9 +221,12 @@ class RankedAllocationEngine(BaseEngine):
             sigs = None
 
             if exec_mode == "strategy":
-                if underlying_strat_func and df is not None and not df.empty:
+                if sym in injected_sub_signals or (underlying_strat_func and df is not None and not df.empty):
                     try:
-                        sigs, ind = underlying_strat_func(df, underlying_strat_params)
+                        if sym in injected_sub_signals:
+                            sigs, ind = injected_sub_signals[sym]
+                        else:
+                            sigs, ind = underlying_strat_func(df, underlying_strat_params)
                         sub_signal = self._resolve_active_signal_state(sigs, ind)
                         if isinstance(ind, pd.DataFrame) and not ind.empty:
                             sub_indicators = {
@@ -250,6 +278,16 @@ class RankedAllocationEngine(BaseEngine):
             }
 
         return targets, diagnostics
+
+    @staticmethod
+    def _as_of_date(value: Any) -> date:
+        if value is None:
+            return timezone.now().date()
+        if isinstance(value, pd.Timestamp):
+            return value.date()
+        if isinstance(value, date):
+            return value.date() if hasattr(value, "hour") else value
+        return pd.Timestamp(value).date()
 
     @staticmethod
     def _is_finite(v: Any) -> bool:
