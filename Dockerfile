@@ -11,13 +11,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 
+# Copy source code and package metadata (README.md, pyproject.toml, apps, core, config)
+COPY . .
+
 # Install Python dependencies
-COPY pyproject.toml .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir .
-
-# Copy source code
-COPY . .
 
 # Ensure start script is executable and uses LF line endings
 RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
