@@ -11,21 +11,26 @@ from apps.strategies.signals.sizing import (
 )
 
 
-def fetch_historical_ohlcv(symbol: str, start_date: str, end_date: str) -> pd.DataFrame:
+def fetch_historical_ohlcv(symbol: str, start_date: Optional[str], end_date: Optional[str]) -> pd.DataFrame:
     """
     Descarga barras históricas de Yahoo Finance con periodo de calentamiento previo
     para que medias móviles largas y Z-Scores tengan datos válidos desde el día 1.
+    Si `start_date` es None, "" o "max"/"all", descarga el histórico completo disponible.
     """
     import yfinance as yf
 
     sym = symbol.strip().upper()
-    dt_start = pd.to_datetime(start_date)
-    dt_end = pd.to_datetime(end_date) + pd.Timedelta(days=1)
-    pad_start = (dt_start - pd.Timedelta(days=180)).strftime("%Y-%m-%d")
-    end_str = dt_end.strftime("%Y-%m-%d")
+    is_full_history = not start_date or str(start_date).strip().lower() in ("max", "all")
+    dt_end = pd.to_datetime(end_date) + pd.Timedelta(days=1) if end_date else None
+    end_str = dt_end.strftime("%Y-%m-%d") if dt_end is not None else None
 
     try:
-        df = yf.download(sym, start=pad_start, end=end_str, progress=False, auto_adjust=True)
+        if is_full_history:
+            df = yf.download(sym, period="max", progress=False, auto_adjust=True)
+        else:
+            dt_start = pd.to_datetime(start_date)
+            pad_start = (dt_start - pd.Timedelta(days=180)).strftime("%Y-%m-%d")
+            df = yf.download(sym, start=pad_start, end=end_str, progress=False, auto_adjust=True)
     except Exception as e:
         raise ValueError(f"Error al descargar datos de Yahoo Finance para '{sym}': {str(e)}")
 
@@ -42,6 +47,12 @@ def fetch_historical_ohlcv(symbol: str, start_date: str, end_date: str) -> pd.Da
 
     df = df[cols_needed].copy().ffill().bfill()
     df.index = pd.to_datetime(df.index)
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_localize(None)
+    if is_full_history and end_date:
+        df = df[df.index <= pd.to_datetime(end_date)]
+        if df.empty:
+            raise ValueError(f"No se encontraron datos históricos para '{sym}' hasta {end_date}.")
     return df
 
 
@@ -174,6 +185,8 @@ class BacktestEngine:
         if not signal_sym:
             signal_sym = traded_sym
 
+        is_full_history = not start_date or str(start_date).strip().lower() in ("max", "all")
+
         # 1. Ingesta de datos
         if df_traded_override is not None:
             # (leverage_study: historia propia, p. ej. con proxy ^NDX antes de 1999)
@@ -182,6 +195,20 @@ class BacktestEngine:
         else:
             df_traded = fetch_historical_ohlcv(traded_sym, start_date, end_date)
             df_signal = fetch_historical_ohlcv(signal_sym, start_date, end_date) if signal_sym != traded_sym else df_traded
+
+        if signal_sym != traded_sym:
+            common_idx = df_traded.index.intersection(df_signal.index)
+            if len(common_idx) < 2:
+                raise ValueError(
+                    f"No hay suficientes fechas en común entre '{traded_sym}' y '{signal_sym}' en el rango seleccionado."
+                )
+            df_traded = df_traded.loc[common_idx].copy()
+            df_signal = df_signal.loc[common_idx].copy()
+
+        effective_start_date = (
+            str(df_traded.index[0].date()) if is_full_history else str(start_date)
+        )
+        effective_end_date = str(df_traded.index[-1].date()) if not end_date else str(end_date)
 
         # 2. Generación de Señales y Atribución por Sub-Estrategia
         signals_series = pd.Series(0, index=df_traded.index)
@@ -379,13 +406,20 @@ class BacktestEngine:
                     "entry_meta": entry_meta_by_date, "exit_meta": exit_meta_by_date}
 
         # Recortar al rango solicitado (eliminando el padding previo de calentamiento)
-        dt_start_pd = pd.to_datetime(start_date)
-        mask_range = df_traded.index >= dt_start_pd
-        df_traded_eval = df_traded[mask_range].copy()
+        if is_full_history:
+            df_traded_eval = df_traded.copy()
+        else:
+            dt_start_pd = pd.to_datetime(effective_start_date)
+            mask_range = df_traded.index >= dt_start_pd
+            df_traded_eval = df_traded[mask_range].copy()
+        if df_traded_eval.empty:
+            raise ValueError(f"No hay datos disponibles para '{traded_sym}' a partir de {effective_start_date}.")
+        actual_start_str = str(df_traded_eval.index[0].date())
+        actual_end_str = str(df_traded_eval.index[-1].date())
         signals_eval = signals_series.reindex(df_traded_eval.index).fillna(0)
 
         if bot_type == "smart_accumulator":
-            return self._simulate_accumulator(
+            res = self._simulate_accumulator(
                 df=df_traded_eval,
                 signals=signals_eval,
                 symbol=traded_sym,
@@ -393,6 +427,9 @@ class BacktestEngine:
                 deposit_frequency=str(deposit_frequency),
                 entry_meta_by_date=entry_meta_by_date,
             )
+            res["start_date"] = actual_start_str
+            res["end_date"] = actual_end_str
+            return res
 
         # 3. Politica de apalancamiento (la misma funcion que usan los motores en vivo) y series de regimen
         if leverage_policy:
@@ -406,7 +443,7 @@ class BacktestEngine:
             from apps.strategies.regimes.service import align_labels, fetch_series_backtest
 
             if regime_series is None:
-                regime_series = fetch_series_backtest(policy, start_date, end_date)
+                regime_series = fetch_series_backtest(policy, actual_start_str, actual_end_str)
             regime_labels = {p: align_labels(regime_series.get(p), df_traded_eval.index) for p in policy.providers}
 
         # 4a. Politica layered: simulador de capas (mismo que en vivo), con interes y llamada de margen
@@ -416,16 +453,19 @@ class BacktestEngine:
             from apps.strategies.leverage.layers import LayerInputs
 
             if layer_inputs is None:
-                ref_start = (pd.to_datetime(start_date) - pd.Timedelta(days=550)).strftime("%Y-%m-%d")
-                layer_inputs = backtest_inputs(policy, ref_start, end_date)
+                ref_start = (pd.to_datetime(actual_start_str) - pd.Timedelta(days=550)).strftime("%Y-%m-%d")
+                layer_inputs = backtest_inputs(policy, ref_start, actual_end_str)
             closes = {**layer_inputs.closes, "self": df_traded["Close"].astype(float)}
-            return run_layered_backtest(
+            res = run_layered_backtest(
                 self, df_traded_eval, signals_eval, traded_sym, policy, LayerInputs(closes=closes),
                 regime_labels, entry_meta_by_date, exit_meta_by_date,
             )
+            res["start_date"] = actual_start_str
+            res["end_date"] = actual_end_str
+            return res
 
         # 4. Simulación de Ejecución con Apalancamiento Dinámico y Atribución
-        return self._simulate(
+        res = self._simulate(
             df=df_traded_eval,
             signals=signals_eval,
             symbol=traded_sym,
@@ -437,6 +477,9 @@ class BacktestEngine:
             leverage_policy=policy,
             regime_labels=regime_labels,
         )
+        res["start_date"] = actual_start_str
+        res["end_date"] = actual_end_str
+        return res
 
     def _simulate_accumulator(
         self,

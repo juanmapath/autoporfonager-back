@@ -204,7 +204,11 @@ class OpsBacktestView(APIView):
 
         today_str = timezone.now().strftime("%Y-%m-%d")
         default_start = (timezone.now() - pd.Timedelta(days=730)).strftime("%Y-%m-%d")
-        start_date = str(request.data.get("start_date") or default_start)
+        raw_start = request.data.get("start_date")
+        full_history = bool(request.data.get("full_history", False)) or (
+            isinstance(raw_start, str) and raw_start.strip().lower() in ("max", "all")
+        )
+        start_date = "max" if full_history else str(raw_start or default_start)
         end_date = str(request.data.get("end_date") or today_str)
         initial_capital = float(request.data.get("initial_capital", 100000.0))
         periodic_deposit = float(request.data.get("periodic_deposit", 0.0) or 0.0)
@@ -231,7 +235,7 @@ class OpsBacktestView(APIView):
             version=v,
             strategy_slug=slug_label,
             instruments=[effective_traded_sym],
-            start_date=start_date,
+            start_date="1900-01-01" if full_history else start_date,
             end_date=end_date,
             initial_capital=Decimal(str(initial_capital)),
             status="running",
@@ -268,6 +272,10 @@ class OpsBacktestView(APIView):
                     deposit_frequency=deposit_frequency,
                 )
 
+            if res.get("start_date"):
+                run.start_date = res["start_date"]
+            if res.get("end_date"):
+                run.end_date = res["end_date"]
             run.status = "done"
             run.metrics = {
                 "roi_pct": res["roi_pct"],
@@ -293,6 +301,11 @@ class OpsBacktestView(APIView):
                 "trades": res.get("trades", []),
                 "trade_markers": res.get("trade_markers", []),
                 "applied_leverage": res.get("applied_leverage", {}),
+                **({
+                    "margin_calls": res["margin_calls"],
+                    "margin_interest_paid": res["margin_interest_paid"],
+                    "resizes": res["resizes"],
+                } if "margin_calls" in res else {}),
             }
             run.equity_curve = res["equity_curve"]
             run.save()
@@ -301,6 +314,10 @@ class OpsBacktestView(APIView):
             data["trades"] = res.get("trades", [])
             data["trade_markers"] = res.get("trade_markers", [])
             data["applied_leverage"] = res.get("applied_leverage", {})
+            if "margin_calls" in res:
+                data["margin_calls"] = res["margin_calls"]
+                data["margin_interest_paid"] = res["margin_interest_paid"]
+                data["resizes"] = res["resizes"]
             data["symbol"] = res.get("symbol", effective_traded_sym)
             data["bot_type"] = res.get("bot_type", bot_type)
             data["total_invested"] = res.get("total_invested", initial_capital)
