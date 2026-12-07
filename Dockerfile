@@ -14,9 +14,9 @@ WORKDIR /app
 # Copy source code and package metadata (README.md, pyproject.toml, apps, core, config)
 COPY . .
 
-# Install Python dependencies
+# Install Python dependencies (editable install avoids duplicating apps/ in site-packages)
 RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir .
+    pip install --no-cache-dir -e .
 
 # Ensure start script is executable and uses LF line endings
 RUN sed -i 's/\r$//' start.sh && chmod +x start.sh
