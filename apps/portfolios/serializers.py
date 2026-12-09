@@ -94,6 +94,7 @@ class PortfolioSerializer(serializers.ModelSerializer):
     total_pnl = serializers.SerializerMethodField()
     total_return_pct = serializers.SerializerMethodField()
     primary_broker = serializers.SerializerMethodField()
+    has_disconnected_broker = serializers.SerializerMethodField()
 
     class Meta:
         model = Portfolio
@@ -104,7 +105,7 @@ class PortfolioSerializer(serializers.ModelSerializer):
             "max_gross_allocation", "paper_initial_capital",
             "follows", "rebalance_pending", "pending_sleeve_funding", "allocations", "pending_allocation_changes",
             "broker_accounts",
-            "current_value", "equity_source", "equity_synced_at", "initial_value", "net_contributions", "total_pnl", "total_return_pct", "primary_broker",
+            "current_value", "equity_source", "equity_synced_at", "initial_value", "net_contributions", "total_pnl", "total_return_pct", "primary_broker", "has_disconnected_broker",
             "created_at",
         ]
         read_only_fields = ["id", "user", "created_at", "pending_sleeve_funding"]
@@ -153,6 +154,10 @@ class PortfolioSerializer(serializers.ModelSerializer):
     def get_primary_broker(self, obj):
         b = obj.broker_accounts.filter(trading_enabled=True).first()
         return BrokerAccountSerializer(b).data if b else None
+
+    def get_has_disconnected_broker(self, obj):
+        from apps.brokers.services import has_blocking_disconnected_broker
+        return has_blocking_disconnected_broker(obj)
 
 
 

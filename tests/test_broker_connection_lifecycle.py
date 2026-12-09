@@ -520,3 +520,89 @@ def test_close_positions_in_market_hours_sends_sell_orders_then_archives_key_aft
     account.refresh_from_db()
     assert account.credential.is_archived
     assert "archive_pending" not in account.order_policy
+
+
+# ---------- 5. Reanudar portafolio paper en simulador local y pausar/reanudar trading ----------
+
+@pytest.mark.django_db
+def test_paper_portfolio_with_disconnected_broker_can_switch_explicitly_to_local_simulator():
+    from apps.marketdata.models import LatestQuote
+    from apps.brokers.services import sync_broker_for_trading
+
+    port, account, strategy, inst = _setup(kind="paper", env="paper", with_position=True)
+    LatestQuote.objects.create(instrument=inst, price=Decimal("125.50"), timestamp=timezone.now())
+
+    with patch("apps.notifications.telegram.send_to_telegram"):
+        res = _client(port).post(
+            f"/api/v1/portfolios/{port.id}/disconnect-broker/", {"confirm": True}, format="json"
+        )
+    assert res.status_code == 200
+    assert res.data["portfolio"]["trading_enabled"] is False
+    assert res.data["portfolio"]["has_disconnected_broker"] is True
+
+    # Sin confirmación explícita de simulador local, devuelve 409.
+    res_block = _client(port).post(
+        f"/api/v1/portfolios/{port.id}/trading-state/", {"trading_enabled": True}, format="json"
+    )
+    assert res_block.status_code == 409
+    assert res_block.data["code"] == "local_simulator_confirmation_required"
+
+    # Con use_local_simulator=True reactiva en simulador local y desasocia allocations y posiciones abiertas.
+    res_ok = _client(port).post(
+        f"/api/v1/portfolios/{port.id}/trading-state/",
+        {"trading_enabled": True, "use_local_simulator": True},
+        format="json",
+    )
+    assert res_ok.status_code == 200
+    assert res_ok.data["portfolio"]["trading_enabled"] is True
+    assert res_ok.data["portfolio"]["has_disconnected_broker"] is False
+
+    port.refresh_from_db()
+    assert port.allocations.get().broker_account is None
+    assert LogicalPosition.objects.filter(portfolio=port, broker_account=None, qty=Decimal("10")).exists()
+    assert sync_broker_for_trading(port) == {}
+
+    # El dispatcher ejecuta en modo simulated_paper usando LatestQuote.
+    intent = _intent(port, inst, None)
+    order = OrderDispatcher().dispatch_intent(intent)
+    assert order.source == "simulated_paper"
+    assert order.status == "filled"
+    assert order.fills.get().fill_price == Decimal("125.50")
+
+
+@pytest.mark.django_db
+def test_live_portfolio_cannot_resume_without_active_broker():
+    port, account, *_ = _setup(kind="live", env="live", with_position=False)
+    with patch("apps.notifications.telegram.send_to_telegram"):
+        _client(port).post(f"/api/v1/portfolios/{port.id}/disconnect-broker/", format="json")
+
+    res = _client(port).post(
+        f"/api/v1/portfolios/{port.id}/trading-state/",
+        {"trading_enabled": True, "use_local_simulator": True},
+        format="json",
+    )
+    assert res.status_code == 400
+    port.refresh_from_db()
+    assert port.trading_enabled is False
+
+
+@pytest.mark.django_db
+def test_pure_paper_portfolio_pause_and_resume():
+    User = get_user_model()
+    user = User.objects.create(email="purepaper@test.com", username="purepaper")
+    port = Portfolio.objects.create(
+        user=user, name="PurePaper", kind="paper", trading_enabled=False, paper_initial_capital=Decimal("10000"),
+    )
+
+    res_on = _client(port).post(
+        f"/api/v1/portfolios/{port.id}/trading-state/", {"trading_enabled": True}, format="json"
+    )
+    assert res_on.status_code == 200
+    assert res_on.data["portfolio"]["trading_enabled"] is True
+    assert res_on.data["portfolio"]["has_disconnected_broker"] is False
+
+    res_off = _client(port).post(
+        f"/api/v1/portfolios/{port.id}/trading-state/", {"trading_enabled": False}, format="json"
+    )
+    assert res_off.status_code == 200
+    assert res_off.data["portfolio"]["trading_enabled"] is False

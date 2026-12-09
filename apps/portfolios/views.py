@@ -321,6 +321,78 @@ class PortfolioViewSet(viewsets.ModelViewSet):
             "portfolio": PortfolioSerializer(portfolio).data,
         })
 
+    @action(detail=True, methods=["post"], url_path="trading-state")
+    def trading_state(self, request, pk=None):
+        """
+        Pausa o reanuda el trading del portafolio.
+        En portafolios `paper` sin broker activo que tuvieron un broker desvinculado previamente,
+        exige `use_local_simulator=true` para confirmar el paso explícito al simulador contable local.
+        En portafolios `live` sin broker activo no permite activar trading.
+        """
+        from apps.brokers.services import enable_local_paper_mode, has_blocking_disconnected_broker
+
+        def as_bool(val):
+            if isinstance(val, bool):
+                return val
+            return str(val).lower() in ("1", "true", "yes")
+
+        portfolio = self.get_object()
+        if "trading_enabled" not in request.data:
+            return Response({"error": "Debes indicar 'trading_enabled' (true o false)."}, status=status.HTTP_400_BAD_REQUEST)
+
+        desired = as_bool(request.data.get("trading_enabled"))
+        use_local_simulator = as_bool(request.data.get("use_local_simulator", False))
+
+        if not desired:
+            portfolio.trading_enabled = False
+            portfolio.save(update_fields=["trading_enabled"])
+            return Response({
+                "success": True,
+                "message": "Trading pausado.",
+                "portfolio": PortfolioSerializer(portfolio).data,
+            })
+
+        has_active_broker = portfolio.broker_accounts.filter(trading_enabled=True).exists()
+        if has_active_broker:
+            portfolio.trading_enabled = True
+            portfolio.save(update_fields=["trading_enabled"])
+            return Response({
+                "success": True,
+                "message": "Trading reanudado.",
+                "portfolio": PortfolioSerializer(portfolio).data,
+            })
+
+        if portfolio.kind != "paper":
+            return Response(
+                {"error": "Este portafolio requiere un broker vinculado para operar. Vincula tu cuenta primero."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if has_blocking_disconnected_broker(portfolio):
+            if not use_local_simulator:
+                return Response(
+                    {
+                        "error": "Este portafolio tenía un broker desvinculado. Confirma si deseas continuar operando en el simulador local.",
+                        "code": "local_simulator_confirmation_required",
+                    },
+                    status=status.HTTP_409_CONFLICT,
+                )
+            enable_local_paper_mode(portfolio)
+            portfolio.refresh_from_db()
+            return Response({
+                "success": True,
+                "message": "Trading reanudado en modo simulador contable local.",
+                "portfolio": PortfolioSerializer(portfolio).data,
+            })
+
+        portfolio.trading_enabled = True
+        portfolio.save(update_fields=["trading_enabled"])
+        return Response({
+            "success": True,
+            "message": "Trading reanudado en modo simulador contable local.",
+            "portfolio": PortfolioSerializer(portfolio).data,
+        })
+
     @action(detail=True, methods=["get"])
     def positions(self, request, pk=None):
         """Posiciones abiertas valoradas a precio actual, con PnL no realizado y apalancamiento."""

@@ -31,9 +31,10 @@ class OrderDispatcher:
         abs_qty = abs(intent.net_delta_qty)
 
         # 0. Un portafolio con broker desvinculado no pasa en silencio a paper simulado.
+        from apps.brokers.services import has_blocking_disconnected_broker
         if broker_account is not None and not broker_account.trading_enabled:
             self._refuse(intent, f"la cuenta {broker_account.display_name} está desvinculada (trading desactivado)")
-        if broker_account is None and portfolio.broker_accounts.exists():
+        if broker_account is None and has_blocking_disconnected_broker(portfolio):
             self._refuse(intent, "el portafolio tiene un broker desvinculado y el intent no tiene cuenta activa")
 
         # 1. Check if execution is AUTO (Alpaca)

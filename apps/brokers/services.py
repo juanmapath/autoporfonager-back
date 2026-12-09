@@ -373,6 +373,83 @@ def sync_alpaca_account(account: BrokerAccount) -> dict:
     return res
 
 
+def has_blocking_disconnected_broker(portfolio) -> bool:
+    """
+    True si el portafolio tiene cuentas de broker desvinculadas y ninguna activa,
+    salvo que sea un portafolio `paper` pasado explícitamente al simulador local.
+    """
+    if portfolio.broker_accounts.filter(trading_enabled=True).exists():
+        return False
+    disconnected = list(portfolio.broker_accounts.filter(trading_enabled=False))
+    if not disconnected:
+        return False
+    if portfolio.kind == "paper" and all(
+        (acc.order_policy or {}).get("detached_for_local_paper") for acc in disconnected
+    ):
+        return False
+    return True
+
+
+def enable_local_paper_mode(portfolio) -> None:
+    """
+    Reactiva un portafolio `paper` sin broker activo para operar en el simulador contable local.
+    Conserva el historial de cuentas desvinculadas, pero desasocia las asignaciones y posiciones
+    abiertas que apuntaban a cuentas desvinculadas para que el allocator y el dispatcher operen
+    con precios de mercado locales (`LatestQuote`).
+    """
+    from django.db import transaction
+    from apps.accounting.models import LogicalPosition
+
+    if portfolio.kind != "paper":
+        raise ValueError("Solo los portafolios paper pueden operar en el simulador local.")
+    if portfolio.broker_accounts.filter(trading_enabled=True).exists():
+        raise ValueError("El portafolio tiene un broker activo vinculado.")
+
+    with transaction.atomic():
+        disconnected = list(portfolio.broker_accounts.filter(trading_enabled=False))
+        for acc in disconnected:
+            acc.order_policy = {
+                **(acc.order_policy or {}),
+                "detached_for_local_paper": True,
+                "paused_portfolio": False,
+            }
+            acc.save(update_fields=["order_policy", "updated_at"])
+
+        if disconnected:
+            portfolio.allocations.filter(broker_account__in=disconnected).update(broker_account=None)
+            open_pos = (
+                LogicalPosition.objects.select_for_update()
+                .filter(portfolio=portfolio, broker_account__in=disconnected)
+                .exclude(qty=0)
+            )
+            for pos in open_pos:
+                existing_local = LogicalPosition.objects.filter(
+                    portfolio=portfolio,
+                    broker_account=None,
+                    strategy=pos.strategy,
+                    instrument=pos.instrument,
+                ).first()
+                if existing_local:
+                    new_qty = existing_local.qty + pos.qty
+                    if new_qty != 0:
+                        existing_local.avg_cost = (
+                            (existing_local.qty * existing_local.avg_cost) + (pos.qty * pos.avg_cost)
+                        ) / new_qty
+                    existing_local.qty = new_qty
+                    existing_local.realized_pnl += pos.realized_pnl
+                    existing_local.save(update_fields=["qty", "avg_cost", "realized_pnl", "updated_at"])
+                    pos.qty = Decimal("0")
+                    pos.realized_pnl = Decimal("0")
+                    pos.save(update_fields=["qty", "realized_pnl", "updated_at"])
+                else:
+                    pos.broker_account = None
+                    pos.save(update_fields=["broker_account", "updated_at"])
+
+        if not portfolio.trading_enabled:
+            portfolio.trading_enabled = True
+            portfolio.save(update_fields=["trading_enabled"])
+
+
 def sync_broker_for_trading(portfolio, broker=None) -> dict:
     """
     Sincroniza el broker antes de dimensionar el rebalanceo de hoy. Lanza BrokerUnavailable si el
@@ -385,7 +462,7 @@ def sync_broker_for_trading(portfolio, broker=None) -> dict:
     if broker is None:
         broker = portfolio.broker_accounts.filter(trading_enabled=True).first()
     if broker is None:
-        if portfolio.broker_accounts.exists():
+        if has_blocking_disconnected_broker(portfolio):
             raise BrokerUnavailable("El broker del portafolio está desvinculado; vuelve a vincularlo para operar.")
         return {}
     if broker.provider != "alpaca":
