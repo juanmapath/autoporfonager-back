@@ -213,7 +213,7 @@ class CryptoPortfolioDetailView(StaffCryptoView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         portfolio.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return Response({"deleted": True}, status=status.HTTP_200_OK)
 
 
 class CryptoPortfolioSymbolManageView(StaffCryptoView):
@@ -276,7 +276,7 @@ class CryptoPortfolioSymbolManageView(StaffCryptoView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
         ps.delete()
-        return Response(status=status.HTTP_204_NO_CONTENT)
+        return Response({"deleted": True, "symbol_id": symbol_id}, status=status.HTTP_200_OK)
 
 
 class CryptoPortfolioSyncView(StaffCryptoView):
