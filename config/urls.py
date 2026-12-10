@@ -45,4 +45,7 @@ urlpatterns = [
     path("api/v1/ops/recommended-portfolios/", OpsRecommendedPortfoliosView.as_view(), name="ops_recommended_portfolios"),
     path("api/v1/ops/backtests/", OpsBacktestView.as_view(), name="ops_backtests"),
     path("api/v1/ops/kill-switch/", OpsKillSwitchView.as_view(), name="ops_kill_switch"),
+
+    # Isolated Crypto 24/7 Perpetual Futures (Staff only)
+    path("api/v1/crypto/", include("apps.crypto_perps.urls")),
 ]

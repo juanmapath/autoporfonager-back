@@ -16,6 +16,7 @@ python manage.py collectstatic --no-input
 # 3. Configurar tareas periódicas y schedules
 echo "[3/5] Configurando tareas y schedules automatizados de trading..."
 python manage.py setup_botops_schedules
+python manage.py setup_crypto_schedules
 
 export DJANGO_SETTINGS_MODULE=${DJANGO_SETTINGS_MODULE:-config.settings.prod}
 
@@ -32,6 +33,10 @@ rm -f /tmp/celerybeat.pid /tmp/celerybeat-schedule* celerybeat.pid celerybeat-sc
 echo "[4/5] Iniciando Celery Workers (exec + main) y Celery Beat..."
 celery -A config worker -n exec@%h -l info -Q execution --concurrency=1 --prefetch-multiplier=1 &
 celery -A config worker -n main@%h -l info -Q celery,pipeline,marketdata,signals,accounting --concurrency=${CELERY_MAIN_CONCURRENCY:-2} --prefetch-multiplier=1 &
+if [ "${CRYPTO_ENGINE_ENABLED:-False}" = "True" ] || [ "${CRYPTO_ENGINE_ENABLED:-False}" = "true" ] || [ "${CRYPTO_ENGINE_ENABLED:-False}" = "1" ]; then
+    echo "    -> Iniciando Worker Dedicado Crypto 24/7 (cola: crypto_247)..."
+    celery -A config worker -n crypto@%h -l info -Q crypto_247 --concurrency=1 --prefetch-multiplier=1 &
+fi
 celery -A config beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler --pidfile=/tmp/celerybeat.pid -s /tmp/celerybeat-schedule &
 
 

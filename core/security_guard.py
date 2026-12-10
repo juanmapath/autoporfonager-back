@@ -24,6 +24,12 @@ PROTECTED_MODELS = {
     "BrokerCredential",
     "KillSwitch",
     "FundingAlert",
+    "CryptoCredential",
+    "CryptoOrder",
+    "CryptoTrade",
+    "CryptoCycleRun",
+    "CryptoEquitySnapshot",
+    "CryptoCashFlow",
 }
 
 

@@ -12,6 +12,11 @@ try:
 except Exception:
     pass
 
+try:
+    import apps.crypto_perps.tasks  # noqa: F401
+except Exception:
+    pass
+
 
 @app.task(bind=True, ignore_result=True)
 def debug_task(self):

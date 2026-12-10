@@ -51,6 +51,7 @@ INSTALLED_APPS = [
     "apps.ops",
     "apps.fundamentals",
     "apps.legacy",
+    "apps.crypto_perps",
 ]
 
 MIDDLEWARE = [
@@ -224,3 +225,7 @@ YAHOO_USE_CURL_CFFI = os.getenv("YAHOO_USE_CURL_CFFI", "False").lower() in ("tru
 FMP_API_KEY = os.getenv("FMP_API_KEY", "")
 EODHD_API_KEY = os.getenv("EODHD_API_KEY", "")
 FMP_DAILY_CALL_BUDGET = int(os.getenv("FMP_DAILY_CALL_BUDGET", "240"))
+
+# Crypto 24/7 Perpetual Futures (Binance USD-M fapi)
+CRYPTO_ENGINE_ENABLED = os.getenv("CRYPTO_ENGINE_ENABLED", "False").lower() in ("true", "1", "yes")
+BINANCE_PROXY_URL = os.getenv("BINANCE_PROXY_URL", "")
