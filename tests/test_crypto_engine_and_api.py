@@ -357,3 +357,34 @@ def test_live_reconcile_real_sl_fill_fees_funding_and_transfers(_mock_tg):
     assert res2["new_transfers"] == 0
     assert res2["new_funding_events"] == 0
     assert CryptoCashFlow.objects.filter(portfolio=port).count() == 2
+
+
+@pytest.mark.django_db
+@patch("apps.crypto_perps.engine.send_to_telegram", return_value=True)
+def test_paused_preview_cycle_does_not_block_scheduled_cycle_after_activation(_mock_tg):
+    staff = User.objects.create_user(email="pause@test.com", username="pause", password="pw", is_staff=True)
+    ex_sym = CryptoExchangeSymbol.objects.create(
+        symbol="SOLUSDT", tier="CoreTrend", is_recommended=True,
+        tick_size=Decimal("0.01"), step_size=Decimal("0.01"), min_qty=Decimal("0.01"), min_notional=Decimal("5"),
+    )
+    bar_t = _seed_trending_candles(ex_sym, n=420, trend="up_fresh")
+    port = CryptoPortfolio.objects.create(
+        user=staff, name="Pause Test", environment="paper_live_data",
+        trading_enabled=False, initial_capital_usdt=Decimal("1000"),
+        cash_balance_usdt=Decimal("1000"), equity_usdt=Decimal("1000"), peak_equity_usdt=Decimal("1000"),
+    )
+    ps = CryptoPortfolioSymbol.objects.create(portfolio=port, exchange_symbol=ex_sym, status="active", cold_start_checked=True)
+
+    # 1) Manual preview while paused -> status must be "skipped", NOT "done"
+    preview = run_8h_preclose_cycle_for_portfolio(port, bar_open_time=bar_t, force=True)
+    assert preview.status == "skipped"
+    ps.refresh_from_db()
+    assert ps.position == 0
+
+    # 2) Activate trading -> scheduled run (force=False) for SAME bar_open_time MUST execute and open position!
+    port.trading_enabled = True
+    port.save()
+    scheduled = run_8h_preclose_cycle_for_portfolio(port, bar_open_time=bar_t, force=False)
+    assert scheduled.status == "done"
+    ps.refresh_from_db()
+    assert ps.position == 1

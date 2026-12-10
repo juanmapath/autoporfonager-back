@@ -807,7 +807,15 @@ def run_8h_preclose_cycle_for_portfolio(
                 source="cycle_8h",
             )
 
-            cycle_run.status = "done" if not errors else "failed"
+            if errors:
+                cycle_run.status = "failed"
+            elif not portfolio.trading_enabled:
+                # Never mark a paused preview run as "done" so that activating trading before
+                # HH:57 UTC still lets the real scheduled 8h pre-close cycle execute.
+                cycle_run.status = "skipped"
+                actions["paused_preview"] = True
+            else:
+                cycle_run.status = "done"
             cycle_run.equity_usdt = final_bal.equity_usdt
             cycle_run.dd_scale = Decimal(str(weight_res.dd_scale))
             cycle_run.actions_summary = actions
