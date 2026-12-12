@@ -160,22 +160,48 @@ class BinanceExecutionAdapter(BaseExecutionAdapter):
         return out
 
     def fetch_open_stop_orders(self) -> Dict[str, List[ExchangeStopOrderInfo]]:
-        rows = self.client.get_open_orders()
         out: Dict[str, List[ExchangeStopOrderInfo]] = {}
-        for r in rows:
-            if r.get("type") not in ("STOP_MARKET", "STOP"):
-                continue
-            sym = r["symbol"]
-            out.setdefault(sym, []).append(
-                ExchangeStopOrderInfo(
-                    symbol=sym,
-                    order_id=str(r["orderId"]),
-                    side=r["side"],
-                    stop_price=Decimal(str(r.get("stopPrice", "0"))),
-                    qty=Decimal(str(r.get("origQty", "0"))),
-                    status=r.get("status", "NEW"),
+        # 1) Query Binance Algo Order API (/fapi/v1/openAlgoOrders) — mandatory for STOP_MARKET
+        try:
+            algo_rows = self.client.get_open_algo_orders()
+            for r in algo_rows:
+                otype = str(r.get("orderType") or r.get("type") or "").upper()
+                if otype not in ("STOP_MARKET", "STOP", ""):
+                    continue
+                sym = r.get("symbol")
+                if not sym:
+                    continue
+                out.setdefault(sym, []).append(
+                    ExchangeStopOrderInfo(
+                        symbol=sym,
+                        order_id=str(r.get("algoId") or r.get("orderId") or ""),
+                        side=str(r.get("side", "")).upper(),
+                        stop_price=Decimal(str(r.get("triggerPrice") or r.get("stopPrice") or "0")),
+                        qty=Decimal(str(r.get("quantity") or r.get("origQty") or "0")),
+                        status=str(r.get("algoStatus") or r.get("status") or "WORKING"),
+                    )
                 )
-            )
+        except Exception as e:
+            logger.warning(f"Could not fetch openAlgoOrders: {e}")
+
+        # 2) Also check legacy openOrders in case any manual stop order exists
+        try:
+            for r in self.client.get_open_orders():
+                if r.get("type") not in ("STOP_MARKET", "STOP"):
+                    continue
+                sym = r["symbol"]
+                out.setdefault(sym, []).append(
+                    ExchangeStopOrderInfo(
+                        symbol=sym,
+                        order_id=str(r["orderId"]),
+                        side=r["side"],
+                        stop_price=Decimal(str(r.get("stopPrice", "0"))),
+                        qty=Decimal(str(r.get("origQty", "0"))),
+                        status=r.get("status", "NEW"),
+                    )
+                )
+        except Exception as e:
+            logger.warning(f"Could not fetch openOrders: {e}")
         return out
 
     def _fetch_real_commission_usdt(self, symbol: str, order_id: str, fallback_notional: Decimal) -> Decimal:
@@ -231,10 +257,24 @@ class BinanceExecutionAdapter(BaseExecutionAdapter):
             client_order_id=client_order_id,
         )
         avg_px = Decimal(str(res.get("avgPrice") or "0"))
-        if avg_px <= 0:
-            avg_px = decision_price
         exec_qty = Decimal(str(res.get("executedQty") or qty))
         order_id = str(res.get("orderId", ""))
+        if avg_px <= 0 and order_id:
+            # Market order avgPrice sometimes settles milliseconds after POST; query once to capture exact fill
+            import time
+            time.sleep(0.25)
+            try:
+                settled = self.client.get_order(symbol=ex_sym.symbol, order_id=order_id)
+                settled_px = Decimal(str(settled.get("avgPrice") or "0"))
+                if settled_px > 0:
+                    avg_px = settled_px
+                settled_qty = Decimal(str(settled.get("executedQty") or "0"))
+                if settled_qty > 0:
+                    exec_qty = settled_qty
+            except Exception:
+                pass
+        if avg_px <= 0:
+            avg_px = decision_price
         real_fee = self._fetch_real_commission_usdt(ex_sym.symbol, order_id, exec_qty * avg_px)
         return FillResult(
             exchange_order_id=order_id,
@@ -248,6 +288,46 @@ class BinanceExecutionAdapter(BaseExecutionAdapter):
     def fetch_order_execution(self, symbol: str, order_id: str) -> Optional[FillResult]:
         if not order_id:
             return None
+        # 1) Try Algo Order lookup first (for STOP_MARKET orders created via /fapi/v1/algoOrder)
+        try:
+            algo_res = self.client.get_algo_order(algo_id=order_id)
+            actual_oid = str(algo_res.get("actualOrderId") or "")
+            actual_px = Decimal(str(algo_res.get("actualPrice") or "0"))
+            qty = Decimal(str(algo_res.get("quantity") or "0"))
+            if actual_oid:
+                try:
+                    child = self.client.get_order(symbol=symbol, order_id=actual_oid)
+                    child_px = Decimal(str(child.get("avgPrice") or "0"))
+                    child_qty = Decimal(str(child.get("executedQty") or qty))
+                    if child_px > 0:
+                        actual_px = child_px
+                    if child_qty > 0:
+                        qty = child_qty
+                except Exception:
+                    pass
+                if actual_px > 0:
+                    real_fee = self._fetch_real_commission_usdt(symbol, actual_oid, qty * actual_px)
+                    return FillResult(
+                        exchange_order_id=actual_oid,
+                        fill_price=actual_px,
+                        qty=qty,
+                        fee_usdt=real_fee,
+                        status=str(algo_res.get("algoStatus", "finished")).lower(),
+                        raw=algo_res,
+                    )
+            elif actual_px > 0:
+                return FillResult(
+                    exchange_order_id=order_id,
+                    fill_price=actual_px,
+                    qty=qty,
+                    fee_usdt=qty * actual_px * PAPER_TAKER_FEE,
+                    status=str(algo_res.get("algoStatus", "finished")).lower(),
+                    raw=algo_res,
+                )
+        except Exception:
+            pass
+
+        # 2) Fallback to standard /fapi/v1/order lookup
         try:
             res = self.client.get_order(symbol=symbol, order_id=order_id)
             avg_px = Decimal(str(res.get("avgPrice") or "0"))
@@ -298,16 +378,21 @@ class BinanceExecutionAdapter(BaseExecutionAdapter):
         )
         return ExchangeStopOrderInfo(
             symbol=ex_sym.symbol,
-            order_id=str(res.get("orderId", "")),
+            order_id=str(res.get("algoId") or res.get("orderId") or ""),
             side=side.upper(),
             stop_price=stop_price,
             qty=qty,
-            status=res.get("status", "NEW"),
+            status=str(res.get("algoStatus") or res.get("status") or "WORKING"),
         )
 
     def cancel_stop_order(self, symbol: str, order_id: str) -> None:
         if not order_id:
             return
+        try:
+            self.client.cancel_algo_order(order_id)
+            return
+        except BinanceAPIError as e:
+            logger.warning(f"Cancel Algo SL {symbol}/{order_id} fallback to standard cancel: {e}")
         try:
             self.client.cancel_order(symbol, order_id)
         except BinanceAPIError as e:

@@ -229,6 +229,22 @@ class BinanceFuturesClient:
         params = {"symbol": symbol} if symbol else {}
         return self._request("GET", "/fapi/v1/openOrders", params=params, signed=True)
 
+    def get_open_algo_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Fetches active conditional/algo orders (STOP_MARKET, etc.) via Binance Algo Order API."""
+        params = {"symbol": symbol} if symbol else {}
+        res = self._request("GET", "/fapi/v1/openAlgoOrders", params=params, signed=True)
+        if isinstance(res, dict):
+            return res.get("orders") or res.get("data") or []
+        return res if isinstance(res, list) else []
+
+    def get_algo_order(self, algo_id: Optional[str] = None, client_algo_id: Optional[str] = None) -> Dict[str, Any]:
+        params: Dict[str, Any] = {}
+        if algo_id:
+            params["algoId"] = algo_id
+        if client_algo_id:
+            params["clientAlgoId"] = client_algo_id
+        return self._request("GET", "/fapi/v1/algoOrder", params=params, signed=True)
+
     def get_order(self, symbol: str, order_id: Optional[str] = None, client_order_id: Optional[str] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"symbol": symbol}
         if order_id:
@@ -300,11 +316,16 @@ class BinanceFuturesClient:
         working_type: str = "MARK_PRICE",
         client_order_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """
+        Places a conditional STOP_MARKET order via Binance USD-M Futures Algo Order API
+        (POST /fapi/v1/algoOrder). Replaces legacy /fapi/v1/order which now returns -4120.
+        """
         params: Dict[str, Any] = {
             "symbol": symbol,
             "side": side.upper(),
+            "algoType": "CONDITIONAL",
             "type": "STOP_MARKET",
-            "stopPrice": format(stop_price.normalize(), "f"),
+            "triggerPrice": format(stop_price.normalize(), "f"),
             "quantity": format(quantity.normalize(), "f"),
             "workingType": working_type,
             "priceProtect": "TRUE",
@@ -312,8 +333,22 @@ class BinanceFuturesClient:
         if reduce_only:
             params["reduceOnly"] = "true"
         if client_order_id:
-            params["newClientOrderId"] = client_order_id[:36]
-        return self._request("POST", "/fapi/v1/order", params=params, signed=True)
+            params["clientAlgoId"] = client_order_id[:36]
+        return self._request("POST", "/fapi/v1/algoOrder", params=params, signed=True)
+
+    def cancel_algo_order(self, algo_id: str) -> Dict[str, Any]:
+        try:
+            return self._request(
+                "DELETE",
+                "/fapi/v1/algoOrder",
+                params={"algoId": algo_id},
+                signed=True,
+            )
+        except BinanceAPIError as e:
+            # Ignore already cancelled / triggered / unknown algo order
+            if e.code in (-2011, -2013, -4120, -4000):
+                return {"status": "ALREADY_GONE", "algoId": algo_id}
+            raise
 
     def cancel_order(self, symbol: str, order_id: str) -> Dict[str, Any]:
         try:

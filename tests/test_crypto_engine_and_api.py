@@ -388,3 +388,50 @@ def test_paused_preview_cycle_does_not_block_scheduled_cycle_after_activation(_m
     assert scheduled.status == "done"
     ps.refresh_from_db()
     assert ps.position == 1
+
+
+@pytest.mark.django_db
+@patch("apps.crypto_perps.engine.send_to_telegram", return_value=True)
+def test_reconcile_always_syncs_exact_binance_entry_price_and_algo_stop_endpoint(_mock_tg):
+    from apps.crypto_perps.binance_client import BinanceFuturesClient
+
+    staff = User.objects.create_user(email="algo@test.com", username="algo", password="pw", is_staff=True)
+    ex_sym = CryptoExchangeSymbol.objects.create(symbol="XRPUSDT", tick_size=Decimal("0.0001"))
+    port = CryptoPortfolio.objects.create(
+        user=staff, name="Algo Live", environment="live", trading_enabled=True,
+        initial_capital_usdt=Decimal("1000"), equity_usdt=Decimal("1000"), peak_equity_usdt=Decimal("1000"),
+    )
+    # DB has slightly stale decision price (1.98), while Binance positionRisk has exact fill (2.00)
+    ps = CryptoPortfolioSymbol.objects.create(
+        portfolio=port, exchange_symbol=ex_sym, status="active",
+        position=1, qty=Decimal("100"), entry_price=Decimal("1.98"),
+        entry_atr=Decimal("0.10"), sl_price=Decimal("1.65"), sl_order_id="",
+    )
+
+    mock_adapter = _MockNakedPositionAdapter(port)
+    reconcile_portfolio_state(port, adapter=mock_adapter, repair_missing_sl=True)
+    ps.refresh_from_db()
+    assert ps.entry_price == Decimal("2.00")
+
+    # Verify BinanceFuturesClient uses /fapi/v1/algoOrder with CONDITIONAL + triggerPrice
+    client = BinanceFuturesClient(api_key="k", api_secret="s", environment="live")
+    captured = {}
+
+    def fake_req(method, path, params=None, signed=False, max_retries=3):
+        captured["method"] = method
+        captured["path"] = path
+        captured["params"] = params
+        return {"algoId": 123456, "algoStatus": "WORKING"}
+
+    client._request = fake_req
+    res = client.place_stop_market_order(
+        symbol="HYPEUSDT", side="BUY", stop_price=Decimal("70.844"), quantity=Decimal("2.56"), client_order_id="csl_1"
+    )
+    assert res["algoId"] == 123456
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/fapi/v1/algoOrder"
+    assert captured["params"]["algoType"] == "CONDITIONAL"
+    assert captured["params"]["type"] == "STOP_MARKET"
+    assert captured["params"]["triggerPrice"] == "70.844"
+    assert captured["params"]["workingType"] == "MARK_PRICE"
+    assert captured["params"]["reduceOnly"] == "true"

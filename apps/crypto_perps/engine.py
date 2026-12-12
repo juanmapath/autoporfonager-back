@@ -173,11 +173,26 @@ def _place_sl_with_retry(
             logger.error(f"Attempt {attempt+1} failed placing SL for {portfolio.name}/{ex_sym.symbol}: {e}")
             time.sleep(0.5)
 
-    _notify_portfolio(
-        portfolio,
-        f"🚨 *ERROR CRÍTICO SL*: No se pudo colocar `STOP_MARKET` en `{ex_sym.symbol}` @ `{ps.sl_price}`. "
-        f"El Watchdog reintentará en el próximo chequeo (10 min). Error: `{last_err}`",
-    )
+    # Anti-spam: alert Telegram at most once per hour for repeated SL errors on the same symbol
+    diag = dict(ps.last_diagnostics or {})
+    last_alert_iso = diag.get("last_sl_error_alert_at")
+    should_alert = True
+    if last_alert_iso:
+        try:
+            last_dt = datetime.fromisoformat(last_alert_iso)
+            if timezone.now() - last_dt < timedelta(hours=1):
+                should_alert = False
+        except Exception:
+            pass
+    if should_alert:
+        diag["last_sl_error_alert_at"] = timezone.now().isoformat()
+        ps.last_diagnostics = diag
+        ps.save(update_fields=["last_diagnostics", "updated_at"])
+        _notify_portfolio(
+            portfolio,
+            f"🚨 *ERROR CRÍTICO SL*: No se pudo colocar `STOP_MARKET` en `{ex_sym.symbol}` @ `{ps.sl_price}`. "
+            f"El Watchdog reintentará automáticamente (silenciado 1h para evitar spam). Error: `{last_err}`",
+        )
     return None
 
 
@@ -422,7 +437,7 @@ def reconcile_portfolio_state(
                 )
                 continue
 
-            # Case 2: Exchange has an open position -> verify STOP_MARKET protection
+            # Case 2: Exchange has an open position -> verify exact entry_price & STOP_MARKET protection
             if ex_pos is not None:
                 ex_side = 1 if ex_pos.position_amt > 0 else -1
                 ex_qty = abs(ex_pos.position_amt)
@@ -430,8 +445,10 @@ def reconcile_portfolio_state(
                 if ps.position != ex_side or ps.qty != ex_qty:
                     ps.position = ex_side
                     ps.qty = ex_qty
-                    if ex_pos.entry_price > 0:
-                        ps.entry_price = ex_pos.entry_price
+                    changed = True
+                if ex_pos.entry_price > 0 and ps.entry_price != ex_pos.entry_price:
+                    ps.entry_price = ex_pos.entry_price
+                    ps.entry_notional_usdt = ex_qty * ex_pos.entry_price
                     changed = True
 
                 sym_stops = open_stops.get(sym, [])
