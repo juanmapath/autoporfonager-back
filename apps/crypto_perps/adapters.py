@@ -123,11 +123,14 @@ class BinanceExecutionAdapter(BaseExecutionAdapter):
                 environment="testnet" if portfolio.environment == "testnet" else "live",
             )
         self._initialized_symbols: set = set()
+        self._one_way_checked: bool = False
 
     def ensure_symbol_settings(self, symbol: str) -> None:
+        if not self._one_way_checked:
+            self.client.set_one_way_mode()
+            self._one_way_checked = True
         if symbol in self._initialized_symbols:
             return
-        self.client.set_one_way_mode()
         self.client.set_margin_type(symbol, "CROSSED")
         self.client.set_leverage(symbol, int(self.portfolio.nominal_leverage))
         self._initialized_symbols.add(symbol)

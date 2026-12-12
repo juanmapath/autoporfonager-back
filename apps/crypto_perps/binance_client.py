@@ -186,6 +186,13 @@ class BinanceFuturesClient:
         return bool(res.get("dualSidePosition", False))
 
     def set_one_way_mode(self) -> Dict[str, Any]:
+        # Only attempt POST if the account is actually in Hedge Mode (dualSidePosition=True);
+        # Binance rejects POST /positionSide/dual with -4067/-4068 whenever any order/position exists.
+        try:
+            if not self.get_position_mode():
+                return {"msg": "already_one_way"}
+        except Exception:
+            pass
         try:
             return self._request(
                 "POST",
@@ -194,9 +201,9 @@ class BinanceFuturesClient:
                 signed=True,
             )
         except BinanceAPIError as e:
-            # -4059: No need to change position side.
-            if e.code == -4059:
-                return {"msg": "already_one_way"}
+            # -4059: No need to change | -4067/-4068: open orders/positions exist
+            if e.code in (-4059, -4067, -4068):
+                return {"msg": f"skipped_code_{e.code}"}
             raise
 
     def set_margin_type(self, symbol: str, margin_type: str = "CROSSED") -> Dict[str, Any]:
@@ -208,9 +215,9 @@ class BinanceFuturesClient:
                 signed=True,
             )
         except BinanceAPIError as e:
-            # -4046: No need to change margin type.
-            if e.code == -4046:
-                return {"msg": "already_crossed"}
+            # -4046: No need to change | -4047/-4048: open orders/positions exist on symbol
+            if e.code in (-4046, -4047, -4048):
+                return {"msg": f"skipped_code_{e.code}"}
             raise
 
     def set_leverage(self, symbol: str, leverage: int = 3) -> Dict[str, Any]:
