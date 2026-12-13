@@ -152,6 +152,33 @@ class CryptoPortfolioListSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["net_transfers_usdt", "cash_balance_usdt", "equity_usdt", "peak_equity_usdt", "last_health", "last_synced_at"]
 
+    def validate_target_annual_vol(self, value):
+        if value < Decimal("0.10") or value > Decimal("1.50"):
+            raise serializers.ValidationError("target_annual_vol debe estar entre 0.10 (10%) y 1.50 (150%).")
+        return value
+
+    def validate_max_gross_leverage(self, value):
+        if value < Decimal("0.25") or value > Decimal("3.00"):
+            raise serializers.ValidationError("max_gross_leverage debe estar entre 0.25x y 3.00x.")
+        return value
+
+    def validate_max_asset_weight(self, value):
+        if value < Decimal("0.05") or value > Decimal("1.00"):
+            raise serializers.ValidationError("max_asset_weight debe estar entre 0.05 (5%) y 1.00 (100%).")
+        return value
+
+    def validate_nominal_leverage(self, value):
+        if value < 1 or value > 10:
+            raise serializers.ValidationError("nominal_leverage debe estar entre 1x y 10x.")
+        return value
+
+    def validate(self, attrs):
+        dd1 = attrs.get("dd_scale_1", getattr(self.instance, "dd_scale_1", Decimal("0.15")))
+        dd2 = attrs.get("dd_scale_2", getattr(self.instance, "dd_scale_2", Decimal("0.25")))
+        if dd1 >= dd2:
+            raise serializers.ValidationError({"dd_scale_1": "dd_scale_1 debe ser menor que dd_scale_2."})
+        return attrs
+
     def get_current_drawdown_pct(self, obj: CryptoPortfolio) -> float:
         return round(obj.current_drawdown_pct * 100.0, 2)
 
@@ -174,11 +201,13 @@ class CryptoPortfolioDetailSerializer(CryptoPortfolioListSerializer):
     recent_cycles = serializers.SerializerMethodField()
     recent_cash_flows = serializers.SerializerMethodField()
     equity_curve = serializers.SerializerMethodField()
+    planned_weights = serializers.SerializerMethodField()
     stats = serializers.SerializerMethodField()
 
     class Meta(CryptoPortfolioListSerializer.Meta):
         fields = CryptoPortfolioListSerializer.Meta.fields + [
-            "symbols", "recent_trades", "recent_orders", "recent_cycles", "recent_cash_flows", "equity_curve", "stats",
+            "symbols", "recent_trades", "recent_orders", "recent_cycles",
+            "recent_cash_flows", "equity_curve", "planned_weights", "stats",
         ]
 
     def get_recent_trades(self, obj: CryptoPortfolio):
@@ -198,6 +227,44 @@ class CryptoPortfolioDetailSerializer(CryptoPortfolioListSerializer):
         snaps.reverse()
         return CryptoEquitySnapshotSerializer(snaps, many=True).data
 
+    def get_planned_weights(self, obj: CryptoPortfolio):
+        """
+        Live preview of next-entry weight (%) and notional (USDT) per active symbol
+        under the portfolio's current sizing_mode, target_annual_vol & max_gross_leverage.
+        """
+        from apps.crypto_perps.marketdata import load_candles_dataframe
+        from apps.crypto_perps.quant import compute_portfolio_weights
+
+        active_links = list(obj.symbols.filter(status="active").select_related("exchange_symbol"))
+        if not active_links:
+            return {}
+        close_map = {}
+        for ps in active_links:
+            df = load_candles_dataframe(ps.exchange_symbol, limit=int(obj.vol_lookback_bars) + 5)
+            close_map[ps.exchange_symbol.symbol] = df["Close"] if not df.empty else None
+
+        res = compute_portfolio_weights(
+            close_series_map=close_map,
+            sizing_mode=obj.sizing_mode,
+            target_annual_vol=float(obj.target_annual_vol),
+            vol_lookback_bars=int(obj.vol_lookback_bars),
+            max_asset_weight=float(obj.max_asset_weight),
+            max_gross_leverage=float(obj.max_gross_leverage),
+            current_equity=float(obj.equity_usdt),
+            peak_equity=float(obj.peak_equity_usdt),
+            dd_scale_1=float(obj.dd_scale_1),
+            dd_scale_2=float(obj.dd_scale_2),
+        )
+        eq = float(obj.equity_usdt)
+        return {
+            sym: {
+                "weight_pct": round(w * 100.0, 2),
+                "notional_usdt": round(eq * w, 2),
+                "ann_vol_pct": round(res.volatilities[sym] * 100.0, 1) if res.volatilities.get(sym) else None,
+            }
+            for sym, w in res.weights.items()
+        }
+
     def get_stats(self, obj: CryptoPortfolio):
         trades = list(obj.trades.all())
         total_trades = len(trades)
@@ -213,12 +280,22 @@ class CryptoPortfolioDetailSerializer(CryptoPortfolioListSerializer):
             if orders_with_slip
             else 0.0
         )
+        open_links = list(obj.symbols.exclude(position=0).select_related("exchange_symbol"))
+        gross_notional = sum(
+            (float(ps.qty * (ps.exchange_symbol.last_mark_price or ps.entry_price)) for ps in open_links),
+            0.0,
+        )
+        eq_f = float(obj.equity_usdt)
+        current_gross_leverage = round(gross_notional / eq_f, 2) if eq_f > 0 else 0.0
+
         contributed = float(obj.initial_capital_usdt + obj.net_transfers_usdt)
         base_cap = contributed if contributed > 0 else max(float(obj.initial_capital_usdt), 1.0)
         total_ret_pct = round((float(obj.equity_usdt) / base_cap - 1.0) * 100.0, 2)
         return {
             "total_return_pct": total_ret_pct,
             "net_transfers_usdt": round(float(obj.net_transfers_usdt), 2),
+            "gross_notional_usdt": round(gross_notional, 2),
+            "current_gross_leverage": current_gross_leverage,
             "total_trades": total_trades,
             "win_rate_pct": round(len(wins) / total_trades * 100.0, 1) if total_trades else 0.0,
             "realized_net_pnl_usdt": round(total_net_pnl, 2),

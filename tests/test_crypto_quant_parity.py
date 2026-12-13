@@ -126,11 +126,26 @@ def test_portfolio_sizing_modes():
     s_high_vol = pd.Series(100.0 * np.exp(np.cumsum(np.random.default_rng(2).normal(0, 0.04, 120))))
     series_map = {"LOW": s_low_vol, "HIGH": s_high_vol}
 
-    # equal_weight
-    eq_res = compute_portfolio_weights(series_map, sizing_mode="equal_weight")
+    # equal_weight 1.0x
+    eq_res = compute_portfolio_weights(
+        series_map, sizing_mode="equal_weight", max_gross_leverage=1.0, max_asset_weight=0.50
+    )
     assert pytest.approx(eq_res.weights["LOW"], rel=1e-6) == 0.5
     assert pytest.approx(eq_res.weights["HIGH"], rel=1e-6) == 0.5
     assert eq_res.dd_scale == 1.0
+
+    # equal_weight 1.5x leveraged
+    eq_lev = compute_portfolio_weights(
+        series_map, sizing_mode="equal_weight", max_gross_leverage=1.5, max_asset_weight=0.80
+    )
+    assert pytest.approx(eq_lev.gross_weight, rel=1e-6) == 1.5
+
+    # vol_target 2.00x (90% vol preset)
+    vt90 = compute_portfolio_weights(
+        series_map, sizing_mode="vol_target", target_annual_vol=0.90, max_asset_weight=0.40, max_gross_leverage=2.00
+    )
+    assert vt90.weights["LOW"] <= 0.40 + 1e-9
+    assert vt90.gross_weight <= 2.00 + 1e-9
 
     # vol_target: low-vol asset gets higher weight than high-vol asset, capped at max_asset_weight
     vt_res = compute_portfolio_weights(

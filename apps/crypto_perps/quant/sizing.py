@@ -65,7 +65,8 @@ def compute_portfolio_weights(
             vols[sym] = None
 
     if sizing_mode == "equal_weight":
-        raw_w = {sym: 1.0 / n for sym in symbols}
+        w_eq = min(max_gross_leverage / n, max_asset_weight)
+        raw_w = {sym: w_eq for sym in symbols}
     else:
         valid_syms = [sym for sym in symbols if vols[sym] is not None and vols[sym] > 0.05]
         if not valid_syms:
