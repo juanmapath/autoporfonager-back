@@ -5,12 +5,23 @@ from rest_framework_simplejwt.views import TokenRefreshView
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
 from apps.users.views import RegisterView, CustomTokenObtainPairView
-from apps.portfolios.views import MeView, PortfolioViewSet, StrategyCatalogView
+from apps.portfolios.views import (
+    BrokerCatalogView,
+    BundleCatalogView,
+    MeView,
+    PortfolioViewSet,
+    StrategyCatalogView,
+)
 from apps.ops.views import (
     OpsOverviewView,
     OpsStrategiesView,
     OpsStrategyCatalogView,
     OpsRecommendedPortfoliosView,
+    OpsBundlesView,
+    OpsBundleDetailView,
+    OpsBundlePropagateView,
+    OpsBundleBacktestPreviewView,
+    OpsClientConfigView,
     OpsBacktestView,
     OpsKillSwitchView,
 )
@@ -32,8 +43,10 @@ urlpatterns = [
     path("api/v1/auth/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
     path("api/v1/me/", MeView.as_view(), name="me"),
 
-    # Public Strategy Catalog
+    # Staff Strategy Catalog & Client Bundle/Broker Catalogs
     path("api/v1/strategies/", StrategyCatalogView.as_view(), name="public_strategies"),
+    path("api/v1/bundles/", BundleCatalogView.as_view(), name="client_bundles"),
+    path("api/v1/brokers/catalog/", BrokerCatalogView.as_view(), name="broker_catalog"),
 
     # User Portfolio Endpoints
     path("api/v1/", include(router.urls)),
@@ -43,6 +56,11 @@ urlpatterns = [
     path("api/v1/ops/strategies/", OpsStrategiesView.as_view(), name="ops_strategies"),
     path("api/v1/ops/strategy-catalog/", OpsStrategyCatalogView.as_view(), name="ops_strategy_catalog"),
     path("api/v1/ops/recommended-portfolios/", OpsRecommendedPortfoliosView.as_view(), name="ops_recommended_portfolios"),
+    path("api/v1/ops/bundles/", OpsBundlesView.as_view(), name="ops_bundles"),
+    path("api/v1/ops/bundles/backtest-preview/", OpsBundleBacktestPreviewView.as_view(), name="ops_bundles_backtest_preview"),
+    path("api/v1/ops/bundles/<int:pk>/", OpsBundleDetailView.as_view(), name="ops_bundle_detail"),
+    path("api/v1/ops/bundles/<int:pk>/propagate/", OpsBundlePropagateView.as_view(), name="ops_bundle_propagate"),
+    path("api/v1/ops/client-config/", OpsClientConfigView.as_view(), name="ops_client_config"),
     path("api/v1/ops/backtests/", OpsBacktestView.as_view(), name="ops_backtests"),
     path("api/v1/ops/kill-switch/", OpsKillSwitchView.as_view(), name="ops_kill_switch"),
 

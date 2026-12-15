@@ -4,8 +4,20 @@ from rest_framework import permissions, status
 from decimal import Decimal
 import pandas as pd
 
-from apps.portfolios.models import Portfolio, RecommendedPortfolio, RecommendedAllocation
-from apps.portfolios.serializers import RecommendedPortfolioSerializer
+from django.db import transaction
+from django.utils.text import slugify
+from apps.portfolios.models import (
+    ClientPlatformConfig,
+    Portfolio,
+    PortfolioBundleAllocation,
+    RecommendedAllocation,
+    RecommendedPortfolio,
+)
+from apps.portfolios.serializers import (
+    AdminBundleSerializer,
+    ClientPlatformConfigSerializer,
+    RecommendedPortfolioSerializer,
+)
 from apps.strategies.models import Strategy, StrategyVersion, BacktestRun
 from apps.strategies.serializers import StrategySerializer, BacktestRunSerializer
 from apps.strategies.backtest import BacktestEngine
@@ -163,19 +175,250 @@ class OpsStrategyCatalogView(APIView):
         return Response(strategies_catalog_with_availability()[name])
 
 
-class OpsRecommendedPortfoliosView(APIView):
+def _parse_admin_bundle_allocations(raw_allocs):
+    """Valida y normaliza la lista [{strategy, target_weight}] de un Motor Inteligente."""
+    from decimal import InvalidOperation
+
+    if not isinstance(raw_allocs, list):
+        raise ValueError("El campo 'allocations' debe ser una lista de {strategy, target_weight}.")
+    parsed = {}
+    for item in raw_allocs:
+        try:
+            sid = int(item.get("strategy"))
+            w = Decimal(str(item.get("target_weight", 0))).quantize(Decimal("0.0001"))
+        except (TypeError, ValueError, InvalidOperation):
+            raise ValueError(f"Asignación inválida: {item!r}")
+        if w < 0 or w > 1:
+            raise ValueError(f"El peso del bot {sid} debe estar entre 0% y 100%.")
+        if w > 0:
+            parsed[sid] = w
+    if parsed:
+        valid_ids = set(
+            Strategy.objects.filter(id__in=parsed.keys()).exclude(kind="cash_sweep").values_list("id", flat=True)
+        )
+        missing = set(parsed.keys()) - valid_ids
+        if missing:
+            raise ValueError(f"Bots inexistentes o inválidos: {sorted(missing)}")
+    total = sum(parsed.values(), Decimal("0"))
+    if total > Decimal("1.0001"):
+        raise ValueError(f"La suma de pesos internos del Motor no puede superar 100% (recibido {total * 100:.2f}%).")
+    return parsed, total
+
+
+class OpsBundlesView(APIView):
+    """CRUD listado y creación de Motores Inteligentes (StrategyBundle / RecommendedPortfolio)."""
     permission_classes = [permissions.IsAdminUser]
 
     def get(self, request):
-        recs = RecommendedPortfolio.objects.all().prefetch_related("allocations")
-        return Response(RecommendedPortfolioSerializer(recs, many=True).data)
+        bundles = RecommendedPortfolio.objects.all().prefetch_related("allocations__strategy")
+        return Response(AdminBundleSerializer(bundles, many=True).data)
 
     def post(self, request):
-        serializer = RecommendedPortfolioSerializer(data=request.data)
+        data = dict(request.data)
+        raw_allocs = data.pop("allocations", None)
+        if not data.get("slug") and data.get("name"):
+            data["slug"] = slugify(str(data["name"]))[:64]
+
+        parsed_allocs = None
+        if raw_allocs is not None:
+            try:
+                parsed_allocs, total_w = _parse_admin_bundle_allocations(raw_allocs)
+            except ValueError as e:
+                return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            if data.get("is_published") and not parsed_allocs:
+                return Response(
+                    {"error": "No puedes publicar un Motor Inteligente sin al menos un bot asignado."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        elif data.get("is_published"):
+            return Response(
+                {"error": "No puedes publicar un Motor Inteligente sin al menos un bot asignado."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = AdminBundleSerializer(data=data)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            bundle = serializer.save(updated_by=request.user)
+            if parsed_allocs:
+                for sid, w in parsed_allocs.items():
+                    RecommendedAllocation.objects.create(recommended=bundle, strategy_id=sid, target_weight=w)
+
+        bundle = RecommendedPortfolio.objects.prefetch_related("allocations__strategy").get(pk=bundle.pk)
+        return Response(AdminBundleSerializer(bundle).data, status=status.HTTP_201_CREATED)
+
+
+class OpsBundleDetailView(APIView):
+    """Detalle, edición (con versionado automático al cambiar bots/pesos) y borrado seguro."""
+    permission_classes = [permissions.IsAdminUser]
+
+    def _get_bundle(self, pk):
+        return RecommendedPortfolio.objects.prefetch_related("allocations__strategy").filter(pk=pk).first()
+
+    def get(self, request, pk):
+        bundle = self._get_bundle(pk)
+        if not bundle:
+            return Response({"error": "Motor Inteligente no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+        return Response(AdminBundleSerializer(bundle).data)
+
+    def put(self, request, pk):
+        return self._update(request, pk, partial=False)
+
+    def patch(self, request, pk):
+        return self._update(request, pk, partial=True)
+
+    def _update(self, request, pk, partial=True):
+        bundle = self._get_bundle(pk)
+        if not bundle:
+            return Response({"error": "Motor Inteligente no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+
+        data = dict(request.data)
+        raw_allocs = data.pop("allocations", None)
+        parsed_allocs = None
+        if raw_allocs is not None:
+            try:
+                parsed_allocs, _ = _parse_admin_bundle_allocations(raw_allocs)
+            except ValueError as e:
+                return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        will_be_published = data.get("is_published", bundle.is_published)
+        effective_has_allocs = (
+            bool(parsed_allocs) if parsed_allocs is not None else bundle.allocations.exists()
+        )
+        if will_be_published and not effective_has_allocs:
+            return Response(
+                {"error": "No puedes publicar un Motor Inteligente sin al menos un bot asignado."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = AdminBundleSerializer(bundle, data=data, partial=partial)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            bundle = serializer.save(updated_by=request.user)
+            if parsed_allocs is not None:
+                old_map = {a.strategy_id: a.target_weight for a in bundle.allocations.all()}
+                if old_map != parsed_allocs:
+                    bundle.allocations.all().delete()
+                    for sid, w in parsed_allocs.items():
+                        RecommendedAllocation.objects.create(recommended=bundle, strategy_id=sid, target_weight=w)
+                    bundle.version += 1
+                    bundle.save(update_fields=["version", "updated_at"])
+
+        bundle = self._get_bundle(pk)
+        return Response(AdminBundleSerializer(bundle).data)
+
+    def delete(self, request, pk):
+        bundle = self._get_bundle(pk)
+        if not bundle:
+            return Response({"error": "Motor Inteligente no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+        active_links = PortfolioBundleAllocation.objects.filter(
+            bundle=bundle,
+            portfolio__status="active",
+        ).filter(target_weight__gt=0, enabled=True).select_related("portfolio")
+        if active_links.exists():
+            names = sorted(set(l.portfolio.name for l in active_links))
+            return Response(
+                {
+                    "error": (
+                        f"No se puede eliminar '{bundle.name}' porque tiene portafolios activos asignados "
+                        f"({', '.join(names[:5])}). Despublícalo para dejar de ofrecerlo a nuevos clientes."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        name = bundle.name
+        bundle.delete()
+        return Response({"success": True, "message": f"Motor Inteligente '{name}' eliminado."})
+
+
+class OpsBundlePropagateView(APIView):
+    """Vista previa (dry_run=true) y propagación controlada de cambios del Motor a clientes suscritos."""
+    permission_classes = [permissions.IsAdminUser]
+
+    def post(self, request, pk):
+        from apps.portfolios.bundles import BundleError, propagate_bundle_to_portfolios
+
+        bundle = RecommendedPortfolio.objects.filter(pk=pk).first()
+        if not bundle:
+            return Response({"error": "Motor Inteligente no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+        apply_at = request.data.get("apply_at") or "next_rebalance"
+        dry_run = bool(request.data.get("dry_run", False))
+        try:
+            res = propagate_bundle_to_portfolios(bundle, apply_at=apply_at, dry_run=dry_run)
+        except BundleError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(res)
+
+
+class OpsBundleBacktestPreviewView(APIView):
+    """Calcula CAGR 1Y, CAGR 5Y, Max Drawdown y Sharpe combinados de los bots de un Motor Inteligente."""
+    permission_classes = [permissions.IsAdminUser]
+
+    def post(self, request):
+        from apps.portfolios.bundles import BundleError, compute_bundle_backtest_metrics
+
+        bundle_id = request.data.get("bundle_id")
+        raw_allocs = request.data.get("allocations")
+        years = int(request.data.get("years", 5) or 5)
+        end_date = request.data.get("end_date") or None
+
+        pairs = []
+        if raw_allocs is not None:
+            try:
+                parsed, _ = _parse_admin_bundle_allocations(raw_allocs)
+            except ValueError as e:
+                return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            strats = {s.id: s for s in Strategy.objects.filter(id__in=parsed.keys())}
+            pairs = [(strats[sid], w) for sid, w in parsed.items() if sid in strats]
+        elif bundle_id:
+            bundle = RecommendedPortfolio.objects.prefetch_related("allocations__strategy").filter(pk=bundle_id).first()
+            if not bundle:
+                return Response({"error": "Motor Inteligente no encontrado."}, status=status.HTTP_404_NOT_FOUND)
+            pairs = [(a.strategy, a.target_weight) for a in bundle.allocations.all()]
+        else:
+            return Response(
+                {"error": "Debes enviar 'allocations' o 'bundle_id'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            metrics = compute_bundle_backtest_metrics(pairs, years=years, end_date=end_date)
+        except (BundleError, ValueError) as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({"error": f"Error calculando backtest combinado: {e}"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return Response(metrics)
+
+
+class OpsClientConfigView(APIView):
+    """Configuración por defecto (rebalanceo y Cash Sweep) para portafolios de clientes."""
+    permission_classes = [permissions.IsAdminUser]
+
+    def get(self, request):
+        cfg = ClientPlatformConfig.get_solo()
+        return Response(ClientPlatformConfigSerializer(cfg).data)
+
+    def put(self, request):
+        return self._update(request, partial=False)
+
+    def patch(self, request):
+        return self._update(request, partial=True)
+
+    def _update(self, request, partial=True):
+        cfg = ClientPlatformConfig.get_solo()
+        serializer = ClientPlatformConfigSerializer(cfg, data=request.data, partial=partial)
         if serializer.is_valid():
-            rec = serializer.save()
-            return Response(RecommendedPortfolioSerializer(rec).data, status=status.HTTP_201_CREATED)
+            serializer.save(updated_by=request.user)
+            return Response(serializer.data)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+# Compatibilidad con ruta legacy /api/v1/ops/recommended-portfolios/
+OpsRecommendedPortfoliosView = OpsBundlesView
 
 
 from django.utils import timezone

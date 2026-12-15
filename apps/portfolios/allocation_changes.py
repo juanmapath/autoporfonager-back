@@ -438,6 +438,22 @@ def apply_pending_allocation_changes(portfolio: Portfolio, as_of_date: date, for
             c.applied = True
             c.resolved_at = now
             c.save(update_fields=["status", "applied", "resolved_at", "updated_at"])
+
+        # Finalizar también pesos pendientes de Motores Inteligentes si aplica.
+        for pba in portfolio.bundle_allocations.filter(pending_target_weight__isnull=False).select_related("bundle"):
+            pba.target_weight = pba.pending_target_weight
+            pba.enabled = pba.target_weight > 0
+            pba.pending_target_weight = None
+            pba.synced_bundle_version = pba.bundle.version
+            pba.save(
+                update_fields=[
+                    "target_weight",
+                    "enabled",
+                    "pending_target_weight",
+                    "synced_bundle_version",
+                    "updated_at",
+                ]
+            )
     logger.info(f"Portfolio {portfolio.id}: aplicados {len(changes)} cambio(s) de peso pendientes ({as_of_date}).")
     return changes
 
@@ -447,4 +463,9 @@ def cancel_pending_changes(portfolio: Portfolio, ids: Optional[Iterable[int]] = 
     qs = portfolio.allocation_changes.filter(status="pending")
     if ids is not None:
         qs = qs.filter(id__in=list(ids))
-    return qs.update(status="cancelled", resolved_at=timezone.now(), updated_at=timezone.now())
+    cancelled = qs.update(status="cancelled", resolved_at=timezone.now(), updated_at=timezone.now())
+    if ids is None:
+        portfolio.bundle_allocations.filter(pending_target_weight__isnull=False).update(
+            pending_target_weight=None, updated_at=timezone.now()
+        )
+    return cancelled

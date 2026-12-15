@@ -1,13 +1,19 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError as DRFValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.shortcuts import get_object_or_404
 from decimal import Decimal
 
-from apps.portfolios.models import Portfolio, Allocation, AllocationChange
+from apps.portfolios.models import Portfolio, Allocation, AllocationChange, RecommendedPortfolio
 from apps.portfolios.serializers import (
-    PortfolioSerializer, AllocationSerializer, AllocationChangeSerializer, pending_changes_payload,
+    AllocationChangeSerializer,
+    AllocationSerializer,
+    ClientBundleSerializer,
+    PortfolioBundleAllocationSerializer,
+    PortfolioSerializer,
+    pending_changes_payload,
 )
 from apps.brokers.models import BrokerAccount
 from apps.brokers.serializers import BrokerAccountSerializer
@@ -67,16 +73,108 @@ class PortfolioViewSet(viewsets.ModelViewSet):
     serializer_class = PortfolioSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    CLIENT_EDITABLE_FIELDS = {"name", "trading_enabled", "cash_sweep_enabled"}
+
     def get_queryset(self):
         # Strict multi-tenant isolation: User only sees their own portfolios
         return Portfolio.objects.filter(user=self.request.user).order_by("-created_at")
 
+    def _require_custom_bots_access(self, portfolio):
+        if portfolio.management_mode == "managed_bundles" and not self.request.user.is_staff:
+            raise PermissionDenied("Este portafolio se gestiona mediante Motores Inteligentes.")
+
     def perform_create(self, serializer):
-        serializer.save(user=self.request.user)
+        from apps.portfolios.bundles import apply_client_defaults
+
+        user = self.request.user
+        requested_kind = serializer.validated_data.get("kind", "paper")
+        if not user.is_staff:
+            if requested_kind == "sandbox":
+                raise PermissionDenied("El modo Sandbox está reservado para administradores.")
+            portfolio = serializer.save(user=user, management_mode="managed_bundles")
+            apply_client_defaults(portfolio, save=True)
+        else:
+            mode = serializer.validated_data.get("management_mode") or "custom_bots"
+            portfolio = serializer.save(user=user, management_mode=mode)
+            if mode == "managed_bundles":
+                apply_client_defaults(portfolio, save=True)
+
+    def perform_update(self, serializer):
+        if not self.request.user.is_staff:
+            forbidden = set(serializer.validated_data.keys()) - self.CLIENT_EDITABLE_FIELDS
+            if forbidden:
+                raise PermissionDenied(
+                    f"No tienes permisos para modificar estos parámetros técnicos: {', '.join(sorted(forbidden))}."
+                )
+        serializer.save()
+
+    @action(detail=True, methods=["get", "put"])
+    def bundles(self, request, pk=None):
+        """Obtiene o actualiza los porcentajes asignados a Motores Inteligentes."""
+        from apps.portfolios.bundles import (
+            BundleError,
+            pending_bundle_changes_payload,
+            preview_bundle_allocation_change,
+            save_bundle_allocations,
+        )
+
+        portfolio = self.get_object()
+        if request.method == "GET":
+            rows = portfolio.bundle_allocations.select_related("bundle").all()
+            return Response({
+                "bundles": PortfolioBundleAllocationSerializer(rows, many=True).data,
+                **pending_bundle_changes_payload(portfolio),
+            })
+
+        items = request.data.get("bundles", [])
+        apply_at = request.data.get("apply_at") or "next_session"
+        try:
+            plan = preview_bundle_allocation_change(portfolio, items, apply_at=apply_at)
+            result = save_bundle_allocations(portfolio, items, apply_at=apply_at)
+        except BundleError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        portfolio.refresh_from_db()
+        rows = portfolio.bundle_allocations.select_related("bundle").all()
+        return Response({
+            "apply_at": result["apply_at"],
+            "changed": result["changed"],
+            "plan": plan if result["changed"] else None,
+            "bundles": PortfolioBundleAllocationSerializer(rows, many=True).data,
+            **pending_bundle_changes_payload(portfolio),
+        })
+
+    @action(detail=True, methods=["post"], url_path="bundles/preview")
+    def bundles_preview(self, request, pk=None):
+        """Vista previa cliente-segura de un cambio de porcentajes de Motores Inteligentes."""
+        from apps.portfolios.bundles import BundleError, preview_bundle_allocation_change
+
+        portfolio = self.get_object()
+        items = request.data.get("bundles", [])
+        apply_at = request.data.get("apply_at") or "next_session"
+        try:
+            plan = preview_bundle_allocation_change(portfolio, items, apply_at=apply_at)
+        except BundleError as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(plan)
+
+    @action(detail=True, methods=["post"], url_path="bundles/cancel-pending")
+    def bundles_cancel_pending(self, request, pk=None):
+        """Cancela los cambios pendientes de Motores Inteligentes del portafolio."""
+        from apps.portfolios.allocation_changes import cancel_pending_changes
+        from apps.portfolios.bundles import pending_bundle_changes_payload
+
+        portfolio = self.get_object()
+        cancelled = cancel_pending_changes(portfolio, ids=None)
+        return Response({
+            "cancelled": cancelled,
+            **pending_bundle_changes_payload(portfolio),
+        })
 
     @action(detail=True, methods=["get", "put"])
     def allocations(self, request, pk=None):
         portfolio = self.get_object()
+        self._require_custom_bots_access(portfolio)
         if request.method == "GET":
             allocs = portfolio.allocations.all()
             return Response(AllocationSerializer(allocs, many=True).data)
@@ -112,6 +210,7 @@ class PortfolioViewSet(viewsets.ModelViewSet):
         """
         from apps.portfolios.allocation_changes import AllocationChangeError, preview_allocation_change
         portfolio = self.get_object()
+        self._require_custom_bots_access(portfolio)
         freq = request.data.get("rebalance_frequency")
         if freq and freq not in dict(Portfolio.REBALANCE_FREQ_CHOICES):
             return Response({"error": f"rebalance_frequency inválida: {freq}"}, status=400)
@@ -129,6 +228,7 @@ class PortfolioViewSet(viewsets.ModelViewSet):
         """Cambios de peso pendientes (y su fecha estimada); ?history=1 incluye el historial."""
         from apps.portfolios.allocation_changes import pending_changes_plan
         portfolio = self.get_object()
+        self._require_custom_bots_access(portfolio)
         data = pending_changes_payload(portfolio)
         data["plan"] = pending_changes_plan(portfolio)
         if request.query_params.get("history"):
@@ -141,6 +241,7 @@ class PortfolioViewSet(viewsets.ModelViewSet):
         """Cancela cambios pendientes: {"ids": [...]} o todos si no se envía `ids`."""
         from apps.portfolios.allocation_changes import cancel_pending_changes
         portfolio = self.get_object()
+        self._require_custom_bots_access(portfolio)
         ids = request.data.get("ids")
         if ids is not None and not isinstance(ids, list):
             return Response({"error": "ids debe ser una lista"}, status=400)
@@ -153,6 +254,16 @@ class PortfolioViewSet(viewsets.ModelViewSet):
         if request.method == "GET":
             accounts = portfolio.broker_accounts.all()
             return Response(BrokerAccountSerializer(accounts, many=True).data)
+
+        # Clientes no-staff solo pueden vincular brokers con conexión automática (cero broker manual)
+        if not request.user.is_staff:
+            req_provider = (request.data.get("provider") or "alpaca").strip().lower()
+            req_mode = (request.data.get("execution_mode") or "auto").strip().lower()
+            if req_provider == "manual" or req_mode == "manual":
+                return Response(
+                    {"error": "Solo se permiten brokers con conexión automática (ej. Alpaca)."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         # POST: Create and validate broker account
         from apps.brokers.serializers import BrokerAccountCreateSerializer
@@ -399,8 +510,51 @@ class PortfolioViewSet(viewsets.ModelViewSet):
         from apps.accounting.services import open_positions
         portfolio = self.get_object()
         result = open_positions(portfolio, refresh=True)
+        rows = [_jsonable(r) for r in result["positions"]]
+
+        # Caja negra total: en portafolios managed_bundles de clientes, consolidar por símbolo y ocultar bots internos
+        if portfolio.management_mode == "managed_bundles" and not request.user.is_staff:
+            merged = {}
+            for r in rows:
+                sym = r.get("symbol") or r.get("instrument")
+                if sym not in merged:
+                    merged[sym] = {
+                        "symbol": sym,
+                        "qty": float(r.get("qty") or 0),
+                        "price": float(r.get("price") or 0),
+                        "market_value": float(r.get("market_value") or 0),
+                        "cost_basis": float(r.get("cost_basis") or (float(r.get("qty") or 0) * float(r.get("avg_cost") or 0))),
+                        "unrealized_pnl": float(r.get("unrealized_pnl") or 0),
+                        "weight_pct": float(r.get("weight_pct") or 0),
+                        "is_cash_sweep": bool(r.get("is_cash_sweep")),
+                    }
+                else:
+                    m = merged[sym]
+                    m["qty"] += float(r.get("qty") or 0)
+                    m["market_value"] += float(r.get("market_value") or 0)
+                    m["cost_basis"] += float(r.get("cost_basis") or (float(r.get("qty") or 0) * float(r.get("avg_cost") or 0)))
+                    m["unrealized_pnl"] += float(r.get("unrealized_pnl") or 0)
+                    m["weight_pct"] += float(r.get("weight_pct") or 0)
+            sanitized = []
+            for m in merged.values():
+                qty = m["qty"]
+                avg_cost = (m["cost_basis"] / qty) if qty else 0.0
+                pnl_pct = ((m["unrealized_pnl"] / m["cost_basis"]) * 100.0) if m["cost_basis"] else 0.0
+                sanitized.append({
+                    "symbol": m["symbol"],
+                    "qty": round(qty, 6),
+                    "avg_cost": round(avg_cost, 4),
+                    "price": round(m["price"], 4),
+                    "market_value": round(m["market_value"], 2),
+                    "unrealized_pnl": round(m["unrealized_pnl"], 2),
+                    "unrealized_pnl_pct": round(pnl_pct, 2),
+                    "weight_pct": round(m["weight_pct"], 2),
+                    "is_cash_sweep": m["is_cash_sweep"],
+                })
+            rows = sorted(sanitized, key=lambda x: x["market_value"], reverse=True)
+
         return Response({
-            "positions": [_jsonable(r) for r in result["positions"]],
+            "positions": rows,
             "summary": _jsonable(result["summary"]),
         })
 
@@ -501,6 +655,7 @@ class PortfolioViewSet(viewsets.ModelViewSet):
     def rebalance_preview(self, request, pk=None):
         """Simulates rebalance calculation without placing any real or broker orders."""
         portfolio = self.get_object()
+        self._require_custom_bots_access(portfolio)
         allocs = portfolio.allocations.filter(enabled=True)
         preview_targets = []
         from apps.accounting.services import portfolio_equity
@@ -529,11 +684,13 @@ class PortfolioViewSet(viewsets.ModelViewSet):
     def drift(self, request, pk=None):
         """Calculates current drift and whether rebalancing threshold is exceeded."""
         portfolio = self.get_object()
+        self._require_custom_bots_access(portfolio)
         return Response(portfolio.calculate_drift_metrics())
 
 
 class StrategyCatalogView(APIView):
-    permission_classes = [permissions.AllowAny]
+    """Catálogo de bots/estrategias individuales — restringido a Staff (caja negra para clientes)."""
+    permission_classes = [permissions.IsAdminUser]
 
     def get(self, request):
         from apps.strategies.signals.metadata import BOT_CATALOG, STRATEGIES_CATALOG
@@ -543,3 +700,45 @@ class StrategyCatalogView(APIView):
             "bot_types": BOT_CATALOG,
             "strategies_catalog": STRATEGIES_CATALOG,
         })
+
+
+class BundleCatalogView(APIView):
+    """Catálogo público/autenticado de Motores Inteligentes publicados para clientes (caja negra)."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        bundles = (
+            RecommendedPortfolio.objects.filter(is_active=True, is_published=True)
+            .order_by("display_order", "name")
+        )
+        return Response(ClientBundleSerializer(bundles, many=True).data)
+
+
+class BrokerCatalogView(APIView):
+    """Lista de brokers automáticos disponibles y próximos para la conexión de portafolios cliente."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        return Response([
+            {
+                "provider": "alpaca",
+                "name": "Alpaca Markets",
+                "status": "available",
+                "environments": ["live", "paper"],
+                "description": "Ejecución automática 100% vía API para acciones y ETFs de EE.UU.",
+            },
+            {
+                "provider": "ibkr",
+                "name": "Interactive Brokers",
+                "status": "coming_soon",
+                "environments": ["live", "paper"],
+                "description": "Conexión automática para cuentas globales IBKR (Próximamente).",
+            },
+            {
+                "provider": "schwab",
+                "name": "Charles Schwab",
+                "status": "coming_soon",
+                "environments": ["live"],
+                "description": "Integración directa con cuentas Schwab (Próximamente).",
+            },
+        ])

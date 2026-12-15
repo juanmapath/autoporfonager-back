@@ -72,7 +72,8 @@ def _book_equity(portfolio, unrealized_pnl: Decimal) -> Decimal:
 
     realized = LogicalPosition.objects.filter(portfolio=portfolio).aggregate(t=Sum("realized_pnl"))["t"] or Decimal("0")
     fees = Fill.objects.filter(order__portfolio=portfolio).aggregate(t=Sum("commission"))["t"] or Decimal("0")
-    return portfolio.paper_initial_capital + realized + unrealized_pnl + dividends_total(portfolio) - fees
+    initial = Decimal(str(portfolio.paper_initial_capital))
+    return initial + realized + unrealized_pnl + dividends_total(portfolio) - fees
 
 
 def portfolio_equity(portfolio, unrealized_pnl: Optional[Decimal] = None, refresh: bool = False) -> dict:
@@ -234,7 +235,7 @@ def equity_series(portfolio) -> list:
         .values_list("effective_date", "amount")
     )
 
-    contributed = portfolio.paper_initial_capital + sum((a for d, a in flows if d <= points[0]["date"]), Decimal("0"))
+    contributed = Decimal(str(portfolio.paper_initial_capital)) + sum((a for d, a in flows if d <= points[0]["date"]), Decimal("0"))
     prev = None
     for p in points:
         flow = Decimal("0")
