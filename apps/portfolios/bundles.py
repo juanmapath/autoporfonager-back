@@ -544,15 +544,166 @@ def propagate_bundle_to_portfolios(
     }
 
 
+def _series_metrics(eq: pd.Series) -> Tuple[float, float]:
+    """Devuelve (cagr_pct, max_drawdown_pct) de una serie de equity indexada por fecha."""
+    if len(eq) < 2 or float(eq.iloc[0]) <= 0:
+        return 0.0, 0.0
+    days = max((eq.index[-1] - eq.index[0]).days, 1)
+    years_cov = max(days / 365.25, 0.1)
+    cagr = (((float(eq.iloc[-1]) / float(eq.iloc[0])) ** (1.0 / years_cov)) - 1.0) * 100.0
+    cum_max = eq.cummax()
+    dd = (eq - cum_max) / cum_max
+    max_dd = float(dd.min() * 100.0) if not dd.empty else 0.0
+    return round(cagr, 2), round(max_dd, 2)
+
+
+def _simulate_spy_mode_b_proxy(
+    start_str: str,
+    end_str: str,
+    vol_mult: float = 1.5,
+    spy_cache: Optional[Dict[str, pd.Series]] = None,
+) -> pd.Series:
+    """
+    Proxy SPY Modo B (prudente): conserva el retorno compuesto esperado de SPY (1.0x CAGR)
+    pero escala las desviaciones diarias alrededor de la media por `vol_mult` (1.5x),
+    reflejando ~1.5x de volatilidad y drawdowns sin inflar artificialmente el CAGR.
+    """
+    from apps.strategies.backtest import fetch_historical_ohlcv
+
+    cache_key = f"SPY:{start_str}:{end_str}"
+    if spy_cache is not None and cache_key in spy_cache:
+        spy_close = spy_cache[cache_key]
+    else:
+        df_spy = fetch_historical_ohlcv("SPY", start_str, end_str)
+        start_ts = pd.Timestamp(start_str)
+        end_ts = pd.Timestamp(end_str)
+        df_spy = df_spy[(df_spy.index >= start_ts) & (df_spy.index <= end_ts)]
+        if len(df_spy) < 2:
+            raise BundleError("No se pudieron obtener suficientes datos históricos de SPY para el proxy.")
+        spy_close = df_spy["Close"].astype(float).sort_index()
+        spy_close = spy_close[~spy_close.index.duplicated(keep="last")]
+        if spy_cache is not None:
+            spy_cache[cache_key] = spy_close
+
+    log_ret = np.log(spy_close / spy_close.shift(1)).dropna()
+    mean_lr = float(log_ret.mean())
+    scaled_lr = mean_lr + float(vol_mult) * (log_ret - mean_lr)
+    scaled_lr = scaled_lr.clip(lower=-0.5, upper=0.5)
+
+    # Reconstruir curva desde 100,000 preservando índice de fechas exacto
+    cum_lr = np.concatenate([[0.0], np.cumsum(scaled_lr.values)])
+    vals = 100000.0 * np.exp(cum_lr)
+    return pd.Series(vals, index=spy_close.index)
+
+
+def _simulate_hold_bot(version, start_str: str, end_str: str) -> pd.Series:
+    """Simula un bot `hold` (Buy & Hold ponderado de sus instrumentos configurados)."""
+    from apps.strategies.backtest import fetch_historical_ohlcv
+
+    insts = list(version.instruments.filter(role="traded").select_related("instrument"))
+    if not insts:
+        insts = list(version.instruments.all().select_related("instrument"))
+    if not insts:
+        raise BundleError("Bot Hold sin instrumentos configurados.")
+
+    start_ts = pd.Timestamp(start_str)
+    end_ts = pd.Timestamp(end_str)
+    cols: Dict[str, pd.Series] = {}
+    weights: Dict[str, float] = {}
+    for si in insts:
+        sym = si.instrument.symbol.strip().upper()
+        df = fetch_historical_ohlcv(sym, start_str, end_str)
+        df = df[(df.index >= start_ts) & (df.index <= end_ts)]
+        if len(df) >= 2:
+            s = df["Close"].astype(float).sort_index()
+            cols[sym] = s[~s.index.duplicated(keep="last")]
+            weights[sym] = max(float(si.weight or 1.0), 0.0)
+
+    if not cols:
+        raise BundleError("No se encontraron datos históricos para los instrumentos del bot Hold.")
+
+    df_all = pd.DataFrame(cols).sort_index().ffill().dropna()
+    total_w = sum(weights.values()) or 1.0
+    norm = df_all / df_all.iloc[0]
+    weighted = sum(norm[sym] * (weights[sym] / total_w) for sym in cols)
+    return (weighted * 100000.0).astype(float)
+
+
+def _simulate_ranked_price_only_bot(
+    strat: Strategy,
+    version,
+    start_str: str,
+    end_str: str,
+) -> Tuple[Optional[pd.Series], Optional[str]]:
+    """
+    Si el bot `ranked_allocation` usa solo métricas de precio, lo simula con paridad real
+    mediante `RankingSimulator`. Devuelve `(equity_series, None)` o `(None, motivo_fallback)`.
+    """
+    from apps.strategies.ranking_backtest.data import align_to_calendar, download_bars, nyse_trading_days
+    from apps.strategies.ranking_backtest.simulator import RankingSimulator, non_price_metrics
+
+    params = dict(version.params or {})
+    bad_metrics = non_price_metrics(params)
+    if bad_metrics:
+        return None, f"Métricas fundamentales sin historia 5a ({', '.join(bad_metrics)})"
+
+    insts = list(version.instruments.filter(role="traded").select_related("instrument"))
+    symbols = [si.instrument.symbol.strip().upper() for si in insts if si.instrument_id]
+    if not symbols:
+        raw_u = params.get("universe") or []
+        symbols = [str(s).strip().upper() for s in raw_u if str(s).strip()]
+    if not symbols:
+        return None, "Universo vacío en bot ranked_allocation"
+
+    start_dt = date.fromisoformat(start_str)
+    pad_start = (start_dt - timedelta(days=400)).isoformat()
+    calendar = nyse_trading_days(pad_start, end_str)
+
+    bars: Dict[str, pd.DataFrame] = {}
+    for sym in symbols:
+        raw_df = download_bars(sym, pad_start, end_str)
+        aligned = align_to_calendar(raw_df, calendar)
+        if not aligned.empty:
+            bars[sym] = aligned
+
+    if not bars:
+        return None, "Sin datos históricos suficientes para el universo de ranking"
+
+    freq = str(params.get("rebalance_frequency") or "monthly")
+    try:
+        sim = RankingSimulator(
+            bars=bars,
+            params=params,
+            start=start_str,
+            end=end_str,
+            frequency=freq,
+            initial_cash=100000.0,
+            calendar=calendar,
+        )
+        res = sim.run()
+        eq = pd.Series(res.equity, index=res.dates, dtype=float)
+        if len(eq) < 2:
+            return None, "Rango de simulación insuficiente para ranking"
+        return eq, None
+    except Exception as e:
+        logger.warning(f"Fallback a proxy SPY para bot ranked '{strat.name}': {e}")
+        return None, str(e)
+
+
 def compute_bundle_backtest_metrics(
     strategy_weights: List[Tuple[Strategy, Decimal]],
     years: int = 5,
     end_date: Optional[str] = None,
+    proxy_vol_mult: float = 1.5,
 ) -> dict:
     """
-    Ejecuta `BacktestEngine.run_for_strategy` para cada bot del Motor Inteligente durante
-    los últimos `years` años, combina las curvas ponderadas con rebalanceo mensual y devuelve
-    CAGR 1Y, CAGR 5Y, Max Drawdown, Sharpe y curva combinada.
+    Simula cada bot del Motor Inteligente durante los últimos `years` años, combina las curvas
+    ponderadas con rebalanceo mensual y devuelve CAGR 1Y, CAGR 5Y, Max Drawdown, Sharpe y
+    desglose transparente de simulación por bot:
+      - Bots técnicos -> BacktestEngine real.
+      - Bots ranked_allocation solo precio -> RankingSimulator real.
+      - Bots hold -> Buy & Hold real del universo.
+      - Bots ranked_allocation con fundamentales -> Proxy SPY Modo B (CAGR 1x SPY, Vol/DD 1.5x).
     """
     from apps.strategies.backtest import BacktestEngine
 
@@ -573,24 +724,74 @@ def compute_bundle_backtest_metrics(
     series_map: Dict[int, pd.Series] = {}
     weights_float: Dict[int, float] = {}
     per_strategy_summary = []
+    spy_cache: Dict[str, pd.Series] = {}
+    proxy_weight_accum = 0.0
 
     for strat, w in valid_pairs:
-        res = engine.run_for_strategy(strat, start_date=start_str, end_date=end_str)
-        curve = res.get("equity_curve") or []
-        if len(curve) < 2:
-            raise BundleError(f"El backtest del bot '{strat.name}' no devolvió suficientes datos.")
-        idx = pd.to_datetime([pt["date"] for pt in curve])
-        vals = pd.Series([float(pt["strategy_value"]) for pt in curve], index=idx).sort_index()
-        vals = vals[~vals.index.duplicated(keep="last")]
+        version = strat.versions.filter(status="live").first() or strat.versions.order_by("-version").first()
+        params = (version.params or {}) if version else {}
+        bot_type = params.get("bot_type") or strat.kind or "one_strategy"
+        norm_w = float(w / total_w)
+
+        vals: Optional[pd.Series] = None
+        sim_mode = "real_backtest"
+        sim_label = "Backtest Real"
+        sim_note = ""
+
+        if bot_type == "ranked_allocation":
+            if version is not None:
+                vals, fallback_reason = _simulate_ranked_price_only_bot(strat, version, start_str, end_str)
+            else:
+                vals, fallback_reason = None, "Sin versión activa configurada"
+
+            if vals is not None:
+                sim_mode = "real_ranking"
+                sim_label = "Ranking Real (Precio)"
+                sim_note = "Simulado con RankingSimulator sobre métricas de precio."
+            else:
+                vals = _simulate_spy_mode_b_proxy(start_str, end_str, vol_mult=proxy_vol_mult, spy_cache=spy_cache)
+                sim_mode = "proxy_spy_mode_b"
+                sim_label = f"Proxy SPY (1x CAGR · {proxy_vol_mult:g}x Vol)"
+                sim_note = fallback_reason or "Proxy SPY Modo B para bot con fundamentales."
+                proxy_weight_accum += norm_w
+
+        elif bot_type == "hold":
+            if version is not None:
+                vals = _simulate_hold_bot(version, start_str, end_str)
+                sim_mode = "real_hold"
+                sim_label = "Hold Real"
+                sim_note = "Buy & Hold histórico del activo configurado."
+            else:
+                vals = _simulate_spy_mode_b_proxy(start_str, end_str, vol_mult=proxy_vol_mult, spy_cache=spy_cache)
+                sim_mode = "proxy_spy_mode_b"
+                sim_label = f"Proxy SPY (1x CAGR · {proxy_vol_mult:g}x Vol)"
+                sim_note = "Sin versión activa configurada; se usó Proxy SPY Modo B."
+                proxy_weight_accum += norm_w
+
+        else:
+            res = engine.run_for_strategy(strat, start_date=start_str, end_date=end_str)
+            curve = res.get("equity_curve") or []
+            if len(curve) < 2:
+                raise BundleError(f"El backtest del bot '{strat.name}' no devolvió suficientes datos.")
+            idx = pd.to_datetime([pt["date"] for pt in curve])
+            vals = pd.Series([float(pt["strategy_value"]) for pt in curve], index=idx).sort_index()
+            vals = vals[~vals.index.duplicated(keep="last")]
+            sim_mode = "real_backtest"
+            sim_label = "Backtest Real"
+
+        cagr_ind, dd_ind = _series_metrics(vals)
         series_map[strat.id] = vals
-        weights_float[strat.id] = float(w / total_w)
+        weights_float[strat.id] = norm_w
         per_strategy_summary.append(
             {
                 "strategy_id": strat.id,
                 "strategy_name": strat.name,
                 "weight": float(w),
-                "cagr_pct": res.get("cagr_pct"),
-                "max_drawdown_pct": res.get("max_drawdown_pct"),
+                "simulation_mode": sim_mode,
+                "simulation_label": sim_label,
+                "simulation_note": sim_note,
+                "cagr_pct": cagr_ind,
+                "max_drawdown_pct": dd_ind,
             }
         )
 
@@ -648,11 +849,17 @@ def compute_bundle_backtest_metrics(
     std = float(step_ret.std()) if len(step_ret) > 1 else 0.0
     sharpe = float((step_ret.mean() / std) * np.sqrt(periods_per_year)) if std > 0 else 0.0
 
+    # Downsample suave a ~180 puntos para la respuesta JSON
+    step = max(1, len(eq) // 180)
+    sampled_idx = list(range(0, len(eq), step))
+    if sampled_idx[-1] != len(eq) - 1:
+        sampled_idx.append(len(eq) - 1)
     curve_out = [
-        {"date": str(dt.date()), "value": round(float(val), 2)}
-        for dt, val in eq.items()
+        {"date": str(eq.index[i].date()), "value": round(float(eq.iloc[i]), 2)}
+        for i in sampled_idx
     ]
 
+    proxy_pct = round(proxy_weight_accum * 100.0, 2)
     return {
         "cagr_1y": round(cagr_1y, 2),
         "cagr_5y": round(cagr_full, 2),
@@ -662,6 +869,9 @@ def compute_bundle_backtest_metrics(
         "start_date": str(dates[0].date()),
         "end_date": str(dates[-1].date()),
         "years_covered": round(years_covered, 2),
+        "proxy_vol_mult": float(proxy_vol_mult),
+        "proxy_weight_pct": proxy_pct,
+        "real_weight_pct": round(100.0 - proxy_pct, 2),
         "strategies": per_strategy_summary,
         "equity_curve": curve_out,
     }

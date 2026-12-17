@@ -365,6 +365,7 @@ class OpsBundleBacktestPreviewView(APIView):
         raw_allocs = request.data.get("allocations")
         years = int(request.data.get("years", 5) or 5)
         end_date = request.data.get("end_date") or None
+        proxy_vol_mult = float(request.data.get("proxy_vol_mult", 1.5) or 1.5)
 
         pairs = []
         if raw_allocs is not None:
@@ -386,7 +387,9 @@ class OpsBundleBacktestPreviewView(APIView):
             )
 
         try:
-            metrics = compute_bundle_backtest_metrics(pairs, years=years, end_date=end_date)
+            metrics = compute_bundle_backtest_metrics(
+                pairs, years=years, end_date=end_date, proxy_vol_mult=proxy_vol_mult
+            )
         except (BundleError, ValueError) as e:
             return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:

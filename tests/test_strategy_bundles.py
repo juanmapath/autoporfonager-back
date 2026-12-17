@@ -352,3 +352,62 @@ def test_compute_bundle_backtest_metrics_combines_curves(sample_strategies):
     assert res["max_drawdown"] <= 0.0
     assert res["metrics_as_of"] == "2026-01-02"
     assert len(res["equity_curve"]) == 6
+
+
+@pytest.mark.django_db
+def test_bundle_backtest_mixed_with_fundamental_spy_mode_b_proxy():
+    import numpy as np
+    import pandas as pd
+    from apps.portfolios.bundles import _simulate_spy_mode_b_proxy
+    from apps.strategies.models import StrategyVersion
+
+    # 1. Verificar propiedad matemática exacta del Proxy SPY Modo B:
+    #    CAGR 1.0x SPY y volatilidad diaria exactamente 1.5x SPY.
+    rng = np.random.default_rng(42)
+    idx = pd.bdate_range("2021-01-04", "2026-01-02")
+    raw_lr = rng.normal(0.0004, 0.01, len(idx))
+    spy_close = 100.0 * np.exp(np.cumsum(raw_lr))
+    spy_df = pd.DataFrame(
+        {"Open": spy_close, "High": spy_close, "Low": spy_close, "Close": spy_close, "Volume": 1000.0},
+        index=idx,
+    )
+
+    with patch("apps.strategies.backtest.fetch_historical_ohlcv", return_value=spy_df):
+        proxy_eq = _simulate_spy_mode_b_proxy("2021-01-04", "2026-01-02", vol_mult=1.5)
+
+    spy_ratio = float(spy_close[-1] / spy_close[0])
+    proxy_ratio = float(proxy_eq.iloc[-1] / proxy_eq.iloc[0])
+    assert proxy_ratio == pytest.approx(spy_ratio, rel=1e-4)
+
+    spy_vol = float(np.log(pd.Series(spy_close) / pd.Series(spy_close).shift(1)).dropna().std())
+    proxy_vol = float(np.log(proxy_eq / proxy_eq.shift(1)).dropna().std())
+    assert proxy_vol == pytest.approx(spy_vol * 1.5, rel=1e-3)
+
+    # 2. Verificar backtest combinado: 1 bot técnico real + 1 bot ranked_allocation con fundamentales -> Proxy SPY Modo B
+    s_tech = Strategy.objects.create(slug="spy-calm-test", name="SPY Calm", kind="one_strategy")
+    s_fund = Strategy.objects.create(slug="garp-fund-test", name="GARP Fundamental", kind="ranked_allocation")
+    StrategyVersion.objects.create(
+        strategy=s_fund,
+        version=1,
+        status="live",
+        params={"metrics": [{"key": "fcf_yield", "weight": 1.0}, {"key": "peg", "weight": 1.0}]},
+    )
+
+    fake_tech_curve = [{"date": str(d.date()), "strategy_value": 100000.0 * (1.0 + 0.0005 * i)} for i, d in enumerate(idx[::8])]
+
+    with patch("apps.strategies.backtest.BacktestEngine.run_for_strategy", return_value={"equity_curve": fake_tech_curve}), \
+         patch("apps.strategies.backtest.fetch_historical_ohlcv", return_value=spy_df):
+        res = compute_bundle_backtest_metrics(
+            [(s_tech, Decimal("0.6")), (s_fund, Decimal("0.4"))],
+            years=5,
+            end_date="2026-01-02",
+            proxy_vol_mult=1.5,
+        )
+
+    assert res["real_weight_pct"] == pytest.approx(60.0)
+    assert res["proxy_weight_pct"] == pytest.approx(40.0)
+    by_id = {r["strategy_id"]: r for r in res["strategies"]}
+    assert by_id[s_tech.id]["simulation_mode"] == "real_backtest"
+    assert by_id[s_fund.id]["simulation_mode"] == "proxy_spy_mode_b"
+    assert res["max_drawdown"] <= 0.0
+
