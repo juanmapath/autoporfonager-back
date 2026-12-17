@@ -1,5 +1,15 @@
 from django.contrib import admin
-from .models import LogicalPosition, BrokerPositionSnapshot, LedgerEntry, EquitySnapshot, SleevePnlDaily, SleeveCashEntry, BenchmarkDaily
+from .models import (
+    BenchmarkDaily,
+    BrokerPositionSnapshot,
+    BundleNavDaily,
+    EquitySnapshot,
+    LedgerEntry,
+    LogicalPosition,
+    SleeveCashEntry,
+    SleevePnlDaily,
+    StrategyNavDaily,
+)
 
 
 @admin.register(SleeveCashEntry)
@@ -44,3 +54,15 @@ class SleevePnlDailyAdmin(admin.ModelAdmin):
 class BenchmarkDailyAdmin(admin.ModelAdmin):
     list_display = ("symbol", "date", "close", "cumulative_return")
     list_filter = ("symbol", "date")
+
+
+@admin.register(StrategyNavDaily)
+class StrategyNavDailyAdmin(admin.ModelAdmin):
+    list_display = ("strategy", "date", "nav", "daily_return", "drawdown", "source")
+    list_filter = ("source", "strategy", "date")
+
+
+@admin.register(BundleNavDaily)
+class BundleNavDailyAdmin(admin.ModelAdmin):
+    list_display = ("bundle", "date", "nav", "daily_return", "drawdown", "bundle_version")
+    list_filter = ("bundle", "date")

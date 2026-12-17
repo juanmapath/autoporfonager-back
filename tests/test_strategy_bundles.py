@@ -411,3 +411,81 @@ def test_bundle_backtest_mixed_with_fundamental_spy_mode_b_proxy():
     assert by_id[s_fund.id]["simulation_mode"] == "proxy_spy_mode_b"
     assert res["max_drawdown"] <= 0.0
 
+
+@pytest.mark.django_db
+def test_ranked_fundamental_strategy_mode_simulates_per_ticker():
+    import pandas as pd
+    from apps.strategies.models import StrategyInstrument, StrategyVersion
+
+    inst_a = Instrument.objects.create(symbol="AAPL", name="Apple", asset_class="equity")
+    inst_b = Instrument.objects.create(symbol="MSFT", name="Microsoft", asset_class="equity")
+
+    s_mag = Strategy.objects.create(slug="mag10-test", name="MAG10 Test", kind="ranked_allocation")
+    v = StrategyVersion.objects.create(
+        strategy=s_mag,
+        version=1,
+        status="live",
+        params={
+            "metrics": [{"key": "fcf_yield", "weight": 1.0}, {"key": "peg", "weight": 1.0}],
+            "execution": {"mode": "strategy", "strategy_name": "Combo_ZCrossDema", "params": {}},
+        },
+    )
+    StrategyInstrument.objects.create(version=v, instrument=inst_a, role="traded", weight=Decimal("0.5"))
+    StrategyInstrument.objects.create(version=v, instrument=inst_b, role="traded", weight=Decimal("0.5"))
+
+    idx = pd.bdate_range("2021-01-04", "2026-01-02")
+    curve_a = [{"date": str(d.date()), "strategy_value": 100000.0 * (1.0 + 0.001 * i)} for i, d in enumerate(idx[::20])]
+    # Simular ticker B que empezó más tarde (IPO reciente)
+    curve_b = [{"date": str(d.date()), "strategy_value": 100000.0 * (1.0 + 0.002 * i)} for i, d in enumerate(idx[400::20])]
+
+    def fake_run_for_config(self, traded_symbol, **kwargs):
+        return {"equity_curve": curve_a if traded_symbol == "AAPL" else curve_b}
+
+    with patch("apps.strategies.backtest.BacktestEngine.run_for_config", new=fake_run_for_config):
+        res = compute_bundle_backtest_metrics(
+            [(s_mag, Decimal("1.0"))],
+            years=5,
+            end_date="2026-01-02",
+        )
+
+    assert res["real_weight_pct"] == pytest.approx(100.0)
+    assert res["proxy_weight_pct"] == pytest.approx(0.0)
+    st = res["strategies"][0]
+    assert st["simulation_mode"] == "real_ticker_strategy"
+    assert "Combo_ZCrossDema" in st["simulation_label"]
+    assert "2/2" in st["simulation_label"]
+
+
+@pytest.mark.django_db
+def test_live_nav_tracker_records_strategy_and_bundle_history(client_user, sample_bundles, sample_strategies):
+    from apps.accounting.models import BundleNavDaily, SleevePnlDaily, StrategyNavDaily
+    from apps.accounting.nav_tracker import record_live_nav_snapshots, summarize_nav_history
+
+    b1, _, _ = sample_bundles  # 50% s1, 50% s2
+    s1, s2, _ = sample_strategies
+    p = Portfolio.objects.create(user=client_user, kind="paper", management_mode="custom_bots", name="TrackP")
+
+    # Día 1: base
+    SleevePnlDaily.objects.create(portfolio=p, strategy=s1, date=date(2026, 12, 10), sleeve_value=Decimal("10000"), pnl=Decimal("0"))
+    SleevePnlDaily.objects.create(portfolio=p, strategy=s2, date=date(2026, 12, 10), sleeve_value=Decimal("10000"), pnl=Decimal("0"))
+    record_live_nav_snapshots(date(2026, 12, 10))
+
+    # Día 2: s1 +2% (+200), s2 -1% (-100) -> bundle b1 (50/50) = +0.5%
+    SleevePnlDaily.objects.create(portfolio=p, strategy=s1, date=date(2026, 12, 11), sleeve_value=Decimal("10200"), pnl=Decimal("200"))
+    SleevePnlDaily.objects.create(portfolio=p, strategy=s2, date=date(2026, 12, 11), sleeve_value=Decimal("9900"), pnl=Decimal("-100"))
+    record_live_nav_snapshots(date(2026, 12, 11))
+
+    s1_nav = StrategyNavDaily.objects.get(strategy=s1, date=date(2026, 12, 11))
+    s2_nav = StrategyNavDaily.objects.get(strategy=s2, date=date(2026, 12, 11))
+    b1_nav = BundleNavDaily.objects.get(bundle=b1, date=date(2026, 12, 11))
+
+    assert s1_nav.source == "live_sleeves"
+    assert float(s1_nav.nav) == pytest.approx(102.0, rel=1e-4)
+    assert float(s2_nav.nav) == pytest.approx(99.0, rel=1e-4)
+    assert float(b1_nav.nav) == pytest.approx(100.5, rel=1e-4)
+
+    summary = summarize_nav_history(BundleNavDaily.objects.filter(bundle=b1).order_by("date"))
+    assert summary["observations"] == 2
+    assert summary["total_return_pct"] == pytest.approx(0.5, abs=0.05)
+
+

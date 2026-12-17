@@ -1019,6 +1019,12 @@ def accounting_daily_snapshot():
         created += 1
         record_sleeve_pnl(port, today, total_eq)
 
+    try:
+        from apps.accounting.nav_tracker import record_live_nav_snapshots
+        record_live_nav_snapshots(today)
+    except Exception as e:
+        logger.exception(f"Error registrando live NAV snapshots ({today}): {e}")
+
     return f"Created {created} daily equity snapshots"
 
 

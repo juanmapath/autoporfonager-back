@@ -690,6 +690,94 @@ def _simulate_ranked_price_only_bot(
         return None, str(e)
 
 
+def _simulate_ranked_strategy_per_ticker(
+    strat: Strategy,
+    version,
+    start_str: str,
+    end_str: str,
+) -> Tuple[Optional[pd.Series], Optional[dict]]:
+    """
+    Para bots `ranked_allocation` con métricas fundamentales pero en `execution.mode == "strategy"`
+    (ej. MAG10, SPECULATOR LESS50B, Disruptive Tech con Combo_ZCrossDema):
+    simula la sub-estrategia real en cada ticker del universo y combina los retornos equiponderados
+    (1/N entre los tickers con historia vigente en cada fecha, sin truncar por IPOs recientes).
+    """
+    from apps.strategies.backtest import BacktestEngine
+
+    params = dict(version.params or {})
+    execution = params.get("execution") or {}
+    exec_mode = str(execution.get("mode") or "hold").strip().lower()
+    if exec_mode != "strategy":
+        return None, None
+
+    sub_name = execution.get("strategy_name") or execution.get("strategy_function")
+    sub_params = execution.get("params", execution.get("strategy_params", {}))
+    if not sub_name:
+        return None, None
+
+    insts = list(version.instruments.filter(role="traded").select_related("instrument"))
+    symbols = [si.instrument.symbol.strip().upper() for si in insts if si.instrument_id]
+    if not symbols:
+        raw_u = params.get("universe") or []
+        symbols = [str(s).strip().upper() for s in raw_u if str(s).strip()]
+    if not symbols:
+        return None, None
+
+    engine = BacktestEngine(initial_cash=100000.0)
+    base_lev = float(params.get("leverage", 1.0) or 1.0)
+    max_lev = float(params.get("max_leverage", base_lev) or base_lev)
+    ticker_series: Dict[str, pd.Series] = {}
+
+    for sym in symbols:
+        try:
+            res = engine.run_for_config(
+                bot_type="one_strategy",
+                traded_symbol=sym,
+                signal_symbol=sym,
+                strategies=[{"strategy_name": sub_name, "params": sub_params}],
+                start_date=start_str,
+                end_date=end_str,
+                leverage=base_lev,
+                max_leverage=max_lev,
+                use_dynamic_leverage=False,
+            )
+            curve = res.get("equity_curve") or []
+            if len(curve) < 2:
+                continue
+            idx = pd.to_datetime([pt["date"] for pt in curve])
+            s = pd.Series([float(pt["strategy_value"]) for pt in curve], index=idx).sort_index()
+            s = s[~s.index.duplicated(keep="last")]
+            if len(s) >= 2:
+                ticker_series[sym] = s
+        except Exception as e:
+            logger.warning(f"Omitiendo ticker {sym} en simulación por ticker de '{strat.name}': {e}")
+
+    if not ticker_series:
+        return None, None
+
+    # Unir sobre todas las fechas disponibles; solo ffill después del primer dato de cada ticker (sin bfill)
+    all_dates = pd.DatetimeIndex(sorted(set().union(*[set(s.index) for s in ticker_series.values()])))
+    df = pd.DataFrame(index=all_dates)
+    for sym, s in ticker_series.items():
+        first_dt = s.index[0]
+        aligned = s.reindex(all_dates).ffill()
+        aligned[aligned.index < first_dt] = np.nan
+        df[sym] = aligned
+
+    # Retorno equiponderado (1/N) sobre los tickers ya listados en cada paso
+    rets = df.pct_change(fill_method=None)
+    avg_ret = rets.mean(axis=1, skipna=True).fillna(0.0)
+    eq = (100000.0 * (1.0 + avg_ret).cumprod()).astype(float)
+    if len(eq) < 2:
+        return None, None
+
+    return eq, {
+        "strategy_name": sub_name,
+        "tickers_used": len(ticker_series),
+        "tickers_total": len(symbols),
+    }
+
+
 def compute_bundle_backtest_metrics(
     strategy_weights: List[Tuple[Strategy, Decimal]],
     years: int = 5,
@@ -749,11 +837,29 @@ def compute_bundle_backtest_metrics(
                 sim_label = "Ranking Real (Precio)"
                 sim_note = "Simulado con RankingSimulator sobre métricas de precio."
             else:
-                vals = _simulate_spy_mode_b_proxy(start_str, end_str, vol_mult=proxy_vol_mult, spy_cache=spy_cache)
-                sim_mode = "proxy_spy_mode_b"
-                sim_label = f"Proxy SPY (1x CAGR · {proxy_vol_mult:g}x Vol)"
-                sim_note = fallback_reason or "Proxy SPY Modo B para bot con fundamentales."
-                proxy_weight_accum += norm_w
+                # Si usa fundamentales pero opera en modo estrategia (ej. Combo_ZCrossDema), simular por ticker
+                ticker_vals, ticker_meta = (
+                    _simulate_ranked_strategy_per_ticker(strat, version, start_str, end_str)
+                    if version is not None
+                    else (None, None)
+                )
+                if ticker_vals is not None and ticker_meta is not None:
+                    vals = ticker_vals
+                    sim_mode = "real_ticker_strategy"
+                    sim_label = (
+                        f"Estrategia/Ticker ({ticker_meta['strategy_name']} · "
+                        f"{ticker_meta['tickers_used']}/{ticker_meta['tickers_total']})"
+                    )
+                    sim_note = (
+                        f"Simulación 1/N ejecutando {ticker_meta['strategy_name']} sobre "
+                        f"{ticker_meta['tickers_used']} tickers del universo."
+                    )
+                else:
+                    vals = _simulate_spy_mode_b_proxy(start_str, end_str, vol_mult=proxy_vol_mult, spy_cache=spy_cache)
+                    sim_mode = "proxy_spy_mode_b"
+                    sim_label = f"Proxy SPY (1x CAGR · {proxy_vol_mult:g}x Vol)"
+                    sim_note = fallback_reason or "Proxy SPY Modo B para bot en Hold Directo con fundamentales."
+                    proxy_weight_accum += norm_w
 
         elif bot_type == "hold":
             if version is not None:

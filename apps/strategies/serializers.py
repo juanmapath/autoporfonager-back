@@ -26,6 +26,7 @@ class StrategySerializer(serializers.ModelSerializer):
     current_signals = serializers.SerializerMethodField()
     leverage_policy = serializers.SerializerMethodField()
     current_regime = serializers.SerializerMethodField()
+    live_track_record = serializers.SerializerMethodField()
 
     class Meta:
         model = Strategy
@@ -33,8 +34,14 @@ class StrategySerializer(serializers.ModelSerializer):
             "id", "slug", "name", "family", "kind", "engine",
             "timeframe", "decision_offset_minutes",
             "is_active", "signal_only", "versions", "live_version",
-            "current_signals", "leverage_policy", "current_regime",
+            "current_signals", "leverage_policy", "current_regime", "live_track_record",
         ]
+
+    def get_live_track_record(self, obj):
+        from apps.accounting.models import StrategyNavDaily
+        from apps.accounting.nav_tracker import summarize_nav_history
+        rows = StrategyNavDaily.objects.filter(strategy=obj).order_by("date")
+        return summarize_nav_history(rows)
 
     def get_leverage_policy(self, obj):
         v = obj.versions.filter(status="live").first()

@@ -62,6 +62,7 @@ class RecommendedPortfolio(TimeStampedModel):
     sharpe_ratio = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
     metrics_as_of = models.DateField(null=True, blank=True)
     metrics_source = models.CharField(max_length=16, choices=METRICS_SOURCE_CHOICES, default="manual")
+    backtest_summary = models.JSONField(default=dict, blank=True, help_text="Último desglose por bot del backtest combinado")
 
     # Control de versiones internas para propagación controlada a portafolios de clientes
     version = models.PositiveIntegerField(default=1)

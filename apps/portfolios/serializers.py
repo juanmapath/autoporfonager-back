@@ -249,6 +249,7 @@ class RecommendedPortfolioSerializer(serializers.ModelSerializer):
     total_weight = serializers.SerializerMethodField()
     subscribed_portfolios_count = serializers.SerializerMethodField()
     outdated_portfolios_count = serializers.SerializerMethodField()
+    live_track_record = serializers.SerializerMethodField()
 
     class Meta:
         model = RecommendedPortfolio
@@ -258,12 +259,19 @@ class RecommendedPortfolioSerializer(serializers.ModelSerializer):
             "rebalance_frequency", "rebalance_tolerance", "rebalance_tolerance_mode",
             "is_active", "is_published", "display_order",
             "cagr_1y", "cagr_5y", "max_drawdown", "sharpe_ratio",
-            "metrics_as_of", "metrics_source",
+            "metrics_as_of", "metrics_source", "backtest_summary",
             "version", "allocations",
             "total_weight", "subscribed_portfolios_count", "outdated_portfolios_count",
+            "live_track_record",
             "created_at", "updated_at",
         ]
         read_only_fields = ["id", "version", "created_at", "updated_at"]
+
+    def get_live_track_record(self, obj):
+        from apps.accounting.models import BundleNavDaily
+        from apps.accounting.nav_tracker import summarize_nav_history
+        rows = BundleNavDaily.objects.filter(bundle=obj).order_by("date")
+        return summarize_nav_history(rows)
 
     def get_total_weight(self, obj):
         return float(round(sum((a.target_weight for a in obj.allocations.all()), Decimal("0")), 4))

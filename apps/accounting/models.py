@@ -140,3 +140,52 @@ class BenchmarkDaily(TimeStampedModel):
 
     def __str__(self):
         return f"Benchmark {self.symbol} @ {self.date}: {self.close}"
+
+
+class StrategyNavDaily(TimeStampedModel):
+    """
+    Track record real diario (NAV índice base 100) de cada bot/estrategia.
+    Permite construir historial real auditable sin depender de proxies ni del tamaño de una cuenta.
+    """
+    SOURCE_CHOICES = (
+        ("live_sleeves", "Sleeves reales (con fills/comisiones)"),
+        ("signals_mtm", "Señales Mark-to-Market (sin sleeve activo)"),
+    )
+    strategy = models.ForeignKey(Strategy, on_delete=models.CASCADE, related_name="nav_history")
+    date = models.DateField(db_index=True)
+    nav = models.DecimalField(max_digits=16, decimal_places=6, default=100)
+    daily_return = models.DecimalField(max_digits=12, decimal_places=8, default=0)
+    peak_nav = models.DecimalField(max_digits=16, decimal_places=6, default=100)
+    drawdown = models.DecimalField(max_digits=10, decimal_places=6, default=0)
+    source = models.CharField(max_length=24, choices=SOURCE_CHOICES, default="signals_mtm")
+
+    class Meta:
+        unique_together = ("strategy", "date")
+        ordering = ["-date"]
+        indexes = [models.Index(fields=["strategy", "-date"])]
+
+    def __str__(self):
+        return f"StrategyNAV {self.strategy.slug} @ {self.date}: {self.nav:.2f} ({self.daily_return * 100:+.2f}%)"
+
+
+class BundleNavDaily(TimeStampedModel):
+    """
+    Track record real diario (NAV índice base 100) de cada Motor Inteligente (StrategyBundle).
+    Se actualiza cada cierre a partir de los retornos reales de sus estrategias vigentes ese día.
+    """
+    bundle = models.ForeignKey("portfolios.RecommendedPortfolio", on_delete=models.CASCADE, related_name="nav_history")
+    date = models.DateField(db_index=True)
+    nav = models.DecimalField(max_digits=16, decimal_places=6, default=100)
+    daily_return = models.DecimalField(max_digits=12, decimal_places=8, default=0)
+    peak_nav = models.DecimalField(max_digits=16, decimal_places=6, default=100)
+    drawdown = models.DecimalField(max_digits=10, decimal_places=6, default=0)
+    bundle_version = models.PositiveIntegerField(default=1)
+    composition_snapshot = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        unique_together = ("bundle", "date")
+        ordering = ["-date"]
+        indexes = [models.Index(fields=["bundle", "-date"])]
+
+    def __str__(self):
+        return f"BundleNAV {self.bundle.slug} @ {self.date}: {self.nav:.2f} ({self.daily_return * 100:+.2f}%)"
