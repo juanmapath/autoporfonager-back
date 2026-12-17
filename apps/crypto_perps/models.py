@@ -1,5 +1,6 @@
 from decimal import Decimal
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import models
 from core.models import TimeStampedModel, ImmutableModel
 from core.crypto import encrypt_json, decrypt_json
@@ -95,6 +96,89 @@ class CryptoCredential(TimeStampedModel):
         return f"{self.user.email} - {self.label} ({self.environment}) [***{self.key_fingerprint}]"
 
 
+class CryptoBundle(TimeStampedModel):
+    """
+    Motor Inteligente Crypto 24/7 administrado por Staff y ofrecido a clientes
+    en modo caja negra 100% automático sobre perpetuos USDT.
+    """
+    CATEGORY_CHOICES = (
+        ("trend", "Tendencia"),
+        ("growth", "Crecimiento"),
+        ("balanced", "Balanceado"),
+        ("defensive", "Defensivo"),
+        ("tactical", "Táctico / Dinámico"),
+    )
+    RISK_LEVEL_CHOICES = (
+        ("conservative", "Conservador"),
+        ("moderate", "Moderado"),
+        ("growth", "Crecimiento"),
+        ("aggressive", "Agresivo"),
+    )
+    METRICS_SOURCE_CHOICES = (
+        ("manual", "Manual"),
+        ("backtest", "Backtest"),
+        ("hybrid", "Backtest + Ajustado"),
+    )
+    SIZING_CHOICES = (
+        ("equal_weight", "Equal Weight (1/N)"),
+        ("vol_target", "Volatility Target"),
+        ("vol_target_dd", "Vol Target + DD Scaling"),
+    )
+
+    # Identidad comercial
+    slug = models.SlugField(unique=True, max_length=64)
+    name = models.CharField(max_length=128)
+    short_description = models.CharField(max_length=280, blank=True)
+    description = models.TextField(blank=True)
+    category = models.CharField(max_length=32, choices=CATEGORY_CHOICES, default="trend")
+    risk_level = models.CharField(max_length=32, choices=RISK_LEVEL_CHOICES, default="moderate")
+    risk_score = models.PositiveSmallIntegerField(default=3, help_text="Escala 1 (bajo) a 5 (alto)")
+    display_order = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True)
+    is_published = models.BooleanField(default=False, help_text="Visible y seleccionable por clientes")
+
+    # Métricas visibles al cliente (puntos porcentuales, ej. 42.50 = 42.50%)
+    cagr_1y = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    cagr_5y = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    max_drawdown = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    sharpe_ratio = models.DecimalField(max_digits=6, decimal_places=2, null=True, blank=True)
+    metrics_as_of = models.DateField(null=True, blank=True)
+    metrics_source = models.CharField(max_length=16, choices=METRICS_SOURCE_CHOICES, default="manual")
+
+    # Configuración técnica cerrada por el Admin (oculta al cliente)
+    strategy_code = models.CharField(max_length=64, default="tf_210_atrsl")
+    strategy_params = models.JSONField(default=dict, blank=True)
+    sizing_mode = models.CharField(max_length=24, choices=SIZING_CHOICES, default="vol_target_dd")
+    nominal_leverage = models.PositiveSmallIntegerField(default=3)
+    target_annual_vol = models.DecimalField(max_digits=6, decimal_places=4, default=Decimal("0.4500"))
+    vol_lookback_bars = models.PositiveIntegerField(default=90)
+    max_asset_weight = models.DecimalField(max_digits=6, decimal_places=4, default=Decimal("0.3000"))
+    max_gross_leverage = models.DecimalField(max_digits=6, decimal_places=4, default=Decimal("1.2500"))
+    dd_scale_1 = models.DecimalField(max_digits=6, decimal_places=4, default=Decimal("0.1500"))
+    dd_scale_2 = models.DecimalField(max_digits=6, decimal_places=4, default=Decimal("0.2500"))
+    cold_start_max_age_bars = models.PositiveIntegerField(default=15)
+    cold_start_max_ext_atr = models.DecimalField(max_digits=6, decimal_places=2, default=Decimal("2.00"))
+
+    # Universo de pares perpetuos USDT gestionado por Admin
+    symbols = models.ManyToManyField(CryptoExchangeSymbol, blank=True, related_name="crypto_bundles")
+
+    # Control de versiones internas para propagación controlada
+    version = models.PositiveIntegerField(default=1)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+
+    class Meta:
+        ordering = ["display_order", "name"]
+
+    def __str__(self):
+        return f"{self.name} ({self.slug}) v{self.version}"
+
+
 class CryptoPortfolio(TimeStampedModel):
     """
     Isolated 24/7 Crypto Perpetual Futures portfolio running TF_210_ATRSL.
@@ -111,6 +195,10 @@ class CryptoPortfolio(TimeStampedModel):
         ("vol_target", "Volatility Target"),
         ("vol_target_dd", "Vol Target + DD Scaling"),
     )
+    MANAGEMENT_MODE_CHOICES = (
+        ("managed_bundle", "Motor Inteligente (Managed Bundle)"),
+        ("custom", "Configuración Avanzada (Staff / Custom)"),
+    )
 
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL,
@@ -118,6 +206,23 @@ class CryptoPortfolio(TimeStampedModel):
         related_name="crypto_portfolios",
     )
     name = models.CharField(max_length=128)
+    management_mode = models.CharField(
+        max_length=24,
+        choices=MANAGEMENT_MODE_CHOICES,
+        default="custom",
+        db_index=True,
+    )
+    bundle = models.ForeignKey(
+        CryptoBundle,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="portfolios",
+    )
+    synced_bundle_version = models.PositiveIntegerField(default=1)
+    strategy_code = models.CharField(max_length=64, default="tf_210_atrsl")
+    strategy_params = models.JSONField(default=dict, blank=True)
+
     environment = models.CharField(max_length=24, choices=ENV_CHOICES, default="paper_live_data")
     credential = models.ForeignKey(
         CryptoCredential,
@@ -160,6 +265,32 @@ class CryptoPortfolio(TimeStampedModel):
 
     class Meta:
         ordering = ["-created_at"]
+
+    def clean(self):
+        super().clean()
+        if self.pk is None and self.user_id:
+            user = self.user
+            if not user.is_staff or user.plan_id is not None:
+                plan = user.effective_plan
+                if not plan.allow_crypto:
+                    raise ValidationError("Tu plan actual no tiene habilitado el módulo Crypto 24/7.")
+                if self.environment == "live":
+                    live_count = CryptoPortfolio.objects.filter(user=user, environment="live").count()
+                    if live_count >= plan.max_live_crypto_portfolios:
+                        raise ValidationError(
+                            f"Límite de plan alcanzado: máximo {plan.max_live_crypto_portfolios} portafolio(s) Crypto Live."
+                        )
+                elif self.environment == "paper_live_data":
+                    paper_count = CryptoPortfolio.objects.filter(user=user, environment="paper_live_data").count()
+                    if paper_count >= plan.max_paper_crypto_portfolios:
+                        raise ValidationError(
+                            f"Límite de plan alcanzado: máximo {plan.max_paper_crypto_portfolios} portafolio(s) Crypto Paper."
+                        )
+
+    def save(self, *args, **kwargs):
+        if self.pk is None:
+            self.clean()
+        super().save(*args, **kwargs)
 
     @property
     def current_drawdown_pct(self) -> float:
@@ -361,4 +492,29 @@ class CryptoCashFlow(ImmutableModel):
 
     def __str__(self):
         return f"{self.portfolio.name} {self.flow_type} {self.amount_usdt:+.4f} {self.asset} ({self.symbol or 'WALLET'})"
+
+
+class CryptoBundleNavDaily(TimeStampedModel):
+    """
+    Track record real diario (NAV índice base 100) de cada Motor Inteligente Crypto (CryptoBundle),
+    construido a partir del desempeño mark-to-market ajustado por transferencias de sus portafolios.
+    """
+    bundle = models.ForeignKey(CryptoBundle, on_delete=models.CASCADE, related_name="nav_history")
+    date = models.DateField(db_index=True)
+    nav = models.DecimalField(max_digits=16, decimal_places=6, default=Decimal("100.000000"))
+    daily_return = models.DecimalField(max_digits=12, decimal_places=8, default=Decimal("0"))
+    peak_nav = models.DecimalField(max_digits=16, decimal_places=6, default=Decimal("100.000000"))
+    drawdown = models.DecimalField(max_digits=10, decimal_places=6, default=Decimal("0"))
+    bundle_version = models.PositiveIntegerField(default=1)
+    sample_portfolios_count = models.PositiveIntegerField(default=0)
+    composition_snapshot = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        unique_together = ("bundle", "date")
+        ordering = ["-date"]
+        indexes = [models.Index(fields=["bundle", "-date"])]
+
+    def __str__(self):
+        return f"CryptoBundleNAV {self.bundle.slug} @ {self.date}: {self.nav:.2f} ({self.daily_return * 100:+.2f}%)"
+
 

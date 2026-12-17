@@ -23,6 +23,7 @@ def crypto_run_8h_preclose_cycle(force: bool = False):
     from apps.crypto_perps.marketdata import sync_all_active_symbols_8h, refresh_all_mark_prices
     from apps.crypto_perps.models import CryptoPortfolio
     from apps.crypto_perps.engine import run_8h_preclose_cycle_for_portfolio
+    from apps.crypto_perps.bundles import record_crypto_bundle_nav_daily
 
     sync_counts = sync_all_active_symbols_8h(include_forming=True)
     refresh_all_mark_prices()
@@ -41,6 +42,11 @@ def crypto_run_8h_preclose_cycle(force: bool = False):
             logger.exception(f"Unhandled error in crypto cycle for portfolio {portfolio.id}: {e}")
             results[portfolio.id] = {"name": portfolio.name, "status": "failed", "error": str(e)}
 
+    try:
+        record_crypto_bundle_nav_daily()
+    except Exception as e:
+        logger.warning(f"CryptoBundleNavDaily update failed: {e}")
+
     return {"synced_symbols": len(sync_counts), "portfolios": results}
 
 
@@ -56,6 +62,7 @@ def crypto_run_watchdog():
     if not getattr(settings, "CRYPTO_ENGINE_ENABLED", False):
         return {"skipped": True, "reason": "disabled"}
 
+    from django.db.models import Q
     from apps.crypto_perps.marketdata import consolidate_closed_candles_and_funding, refresh_all_mark_prices
     from apps.crypto_perps.models import CryptoPortfolio
     from apps.crypto_perps.engine import reconcile_portfolio_state
@@ -64,7 +71,10 @@ def crypto_run_watchdog():
     prices = refresh_all_mark_prices()
 
     results = {}
-    for portfolio in CryptoPortfolio.objects.filter(trading_enabled=True):
+    watched_qs = CryptoPortfolio.objects.filter(
+        Q(trading_enabled=True) | Q(symbols__position__in=[1, -1])
+    ).distinct()
+    for portfolio in watched_qs:
         try:
             results[portfolio.id] = reconcile_portfolio_state(portfolio, repair_missing_sl=True)
         except Exception as e:

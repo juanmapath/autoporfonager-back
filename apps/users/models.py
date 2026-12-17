@@ -14,6 +14,9 @@ class Plan(TimeStampedModel):
     max_live_portfolios = models.PositiveIntegerField(default=1)
     max_paper_portfolios = models.PositiveIntegerField(default=3)
     max_broker_accounts_per_portfolio = models.PositiveIntegerField(default=5)
+    allow_crypto = models.BooleanField(default=True)
+    max_live_crypto_portfolios = models.PositiveIntegerField(default=1)
+    max_paper_crypto_portfolios = models.PositiveIntegerField(default=2)
 
     def __str__(self):
         return f"{self.name} ({self.code})"
@@ -44,4 +47,7 @@ class User(AbstractUser):
             max_live_portfolios=1,
             max_paper_portfolios=3,
             max_broker_accounts_per_portfolio=5,
+            allow_crypto=True,
+            max_live_crypto_portfolios=1,
+            max_paper_crypto_portfolios=2,
         )

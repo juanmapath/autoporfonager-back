@@ -3,6 +3,8 @@ from .models import (
     CryptoExchangeSymbol,
     CryptoCandle,
     CryptoCredential,
+    CryptoBundle,
+    CryptoBundleNavDaily,
     CryptoPortfolio,
     CryptoPortfolioSymbol,
     CryptoCycleRun,
@@ -26,10 +28,24 @@ class CryptoCredentialAdmin(admin.ModelAdmin):
     list_filter = ("environment",)
 
 
+@admin.register(CryptoBundle)
+class CryptoBundleAdmin(admin.ModelAdmin):
+    list_display = ("name", "slug", "risk_level", "sizing_mode", "nominal_leverage", "is_active", "is_published", "version")
+    list_filter = ("is_active", "is_published", "risk_level", "sizing_mode")
+    search_fields = ("name", "slug")
+    filter_horizontal = ("symbols",)
+
+
+@admin.register(CryptoBundleNavDaily)
+class CryptoBundleNavDailyAdmin(admin.ModelAdmin):
+    list_display = ("bundle", "date", "nav", "daily_return", "drawdown", "bundle_version", "sample_portfolios_count")
+    list_filter = ("bundle",)
+
+
 @admin.register(CryptoPortfolio)
 class CryptoPortfolioAdmin(admin.ModelAdmin):
-    list_display = ("name", "user", "environment", "sizing_mode", "trading_enabled", "equity_usdt", "peak_equity_usdt")
-    list_filter = ("environment", "sizing_mode", "trading_enabled")
+    list_display = ("name", "user", "management_mode", "bundle", "environment", "sizing_mode", "trading_enabled", "equity_usdt", "peak_equity_usdt")
+    list_filter = ("management_mode", "environment", "sizing_mode", "trading_enabled")
 
 
 @admin.register(CryptoPortfolioSymbol)

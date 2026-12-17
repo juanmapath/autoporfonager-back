@@ -50,6 +50,10 @@ class MeView(APIView):
         live_count = Portfolio.objects.filter(user=user, kind="live").exclude(status="closed").count()
         paper_count = Portfolio.objects.filter(user=user, kind="paper").exclude(status="closed").count()
 
+        from apps.crypto_perps.models import CryptoPortfolio
+        live_crypto_count = CryptoPortfolio.objects.filter(user=user, environment="live").count()
+        paper_crypto_count = CryptoPortfolio.objects.filter(user=user, environment="paper_live_data").count()
+
         return Response({
             "email": user.email,
             "username": user.username,
@@ -61,10 +65,15 @@ class MeView(APIView):
                 "max_live_portfolios": plan.max_live_portfolios,
                 "max_paper_portfolios": plan.max_paper_portfolios,
                 "max_broker_accounts_per_portfolio": plan.max_broker_accounts_per_portfolio,
+                "allow_crypto": plan.allow_crypto,
+                "max_live_crypto_portfolios": plan.max_live_crypto_portfolios,
+                "max_paper_crypto_portfolios": plan.max_paper_crypto_portfolios,
             },
             "usage": {
                 "live_portfolios": f"{live_count}/{plan.max_live_portfolios}",
                 "paper_portfolios": f"{paper_count}/{plan.max_paper_portfolios}",
+                "live_crypto_portfolios": f"{live_crypto_count}/{plan.max_live_crypto_portfolios}",
+                "paper_crypto_portfolios": f"{paper_crypto_count}/{plan.max_paper_crypto_portfolios}",
             }
         })
 

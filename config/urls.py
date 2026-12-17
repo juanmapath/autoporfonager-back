@@ -25,6 +25,11 @@ from apps.ops.views import (
     OpsBacktestView,
     OpsKillSwitchView,
 )
+from apps.crypto_perps.views import (
+    OpsCryptoBundlesView,
+    OpsCryptoBundleDetailView,
+    OpsCryptoBundlePropagateView,
+)
 
 router = DefaultRouter()
 router.register(r"portfolios", PortfolioViewSet, basename="portfolio")
@@ -60,10 +65,13 @@ urlpatterns = [
     path("api/v1/ops/bundles/backtest-preview/", OpsBundleBacktestPreviewView.as_view(), name="ops_bundles_backtest_preview"),
     path("api/v1/ops/bundles/<int:pk>/", OpsBundleDetailView.as_view(), name="ops_bundle_detail"),
     path("api/v1/ops/bundles/<int:pk>/propagate/", OpsBundlePropagateView.as_view(), name="ops_bundle_propagate"),
+    path("api/v1/ops/crypto-bundles/", OpsCryptoBundlesView.as_view(), name="ops_crypto_bundles"),
+    path("api/v1/ops/crypto-bundles/<int:pk>/", OpsCryptoBundleDetailView.as_view(), name="ops_crypto_bundle_detail"),
+    path("api/v1/ops/crypto-bundles/<int:pk>/propagate/", OpsCryptoBundlePropagateView.as_view(), name="ops_crypto_bundle_propagate"),
     path("api/v1/ops/client-config/", OpsClientConfigView.as_view(), name="ops_client_config"),
     path("api/v1/ops/backtests/", OpsBacktestView.as_view(), name="ops_backtests"),
     path("api/v1/ops/kill-switch/", OpsKillSwitchView.as_view(), name="ops_kill_switch"),
 
-    # Isolated Crypto 24/7 Perpetual Futures (Staff only)
+    # Isolated Crypto 24/7 Perpetual Futures (Staff + Client Managed Bundles)
     path("api/v1/crypto/", include("apps.crypto_perps.urls")),
 ]

@@ -9,7 +9,17 @@ User = get_user_model()
 class PlanSerializer(serializers.ModelSerializer):
     class Meta:
         model = Plan
-        fields = ("id", "code", "name", "max_live_portfolios", "max_paper_portfolios", "max_broker_accounts_per_portfolio")
+        fields = (
+            "id",
+            "code",
+            "name",
+            "max_live_portfolios",
+            "max_paper_portfolios",
+            "max_broker_accounts_per_portfolio",
+            "allow_crypto",
+            "max_live_crypto_portfolios",
+            "max_paper_crypto_portfolios",
+        )
 
 
 class UserSerializer(serializers.ModelSerializer):
